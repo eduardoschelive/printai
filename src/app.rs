@@ -4,7 +4,8 @@
 use crate::config::{self, Config};
 use crate::platform::{self, capture, clipboard, save, snipping, tray};
 use image::RgbaImage;
-use screenxoter_editor::compose::compose_all;
+use screenxoter_editor::compose::crop_desktop;
+use screenxoter_editor::desktop::{DeskRect, Desktop};
 use screenxoter_editor::geometry::PxRect;
 use screenxoter_editor::overlay_ui::{CaptureMode, OverlayOutcome};
 use screenxoter_editor::overlay_window::{OverlayWindow, overlay_window_size};
@@ -45,15 +46,6 @@ pub fn monitors_changed(current: &[MonitorKey], overlays: &[MonitorKey]) -> bool
     a.sort_unstable();
     b.sort_unstable();
     a != b
-}
-
-/// Index of the monitor containing `point` (physical pixels), if any.
-pub fn monitor_at(monitors: &[MonitorKey], point: (i32, i32)) -> Option<usize> {
-    let (px, py) = (i64::from(point.0), i64::from(point.1));
-    monitors.iter().position(|&(x, y, w, h)| {
-        let (x, y) = (i64::from(x), i64::from(y));
-        px >= x && py >= y && px < x + i64::from(w) && py < y + i64::from(h)
-    })
 }
 
 /// Where overlay windows should be for these monitors (slightly shorter than
@@ -108,14 +100,6 @@ pub fn assign_captures(
     assigned
 }
 
-/// Which overlays flash (a copy happened) as they close.
-#[derive(Clone, Copy)]
-enum Flash {
-    None,
-    One(usize),
-    All,
-}
-
 pub struct App {
     proxy: EventLoopProxy<AppEvent>,
     config: Config,
@@ -126,6 +110,10 @@ pub struct App {
     font: Option<Vec<u8>>,
     /// While a selection is open: the capture shown on each overlay, by index.
     session: Option<Vec<Option<RgbaImage>>>,
+    /// The selection shared by every overlay, across the whole desktop.
+    desk: Desktop,
+    /// One clock for every overlay's animations.
+    clock: Instant,
     started: bool,
 }
 
@@ -143,6 +131,8 @@ impl App {
             overlays: Vec::new(),
             font: platform::ui_font(),
             session: None,
+            desk: Desktop::from_pixels(&[], CaptureMode::Area, None),
+            clock: Instant::now(),
             started: false,
         }
     }
@@ -240,7 +230,13 @@ impl App {
         let captured_ms = started.elapsed().as_millis();
 
         let cursor = platform::cursor_position();
-        for (overlay, image) in self.overlays.iter_mut().zip(&session) {
+        self.desk = Desktop::from_pixels(
+            &self.overlay_monitor_keys(),
+            self.config.capture_mode,
+            cursor,
+        );
+        let now = self.now();
+        for (index, (overlay, image)) in self.overlays.iter_mut().zip(&session).enumerate() {
             let (p, s) = (overlay.monitor_position(), overlay.monitor_size());
             let Some(image) = image else {
                 log::warn!("no capture for monitor at ({}, {})", p.x, p.y);
@@ -249,7 +245,7 @@ impl App {
             let focus = cursor.is_some_and(|(x, y)| {
                 x >= p.x && y >= p.y && x < p.x + s.width as i32 && y < p.y + s.height as i32
             });
-            overlay.show(image, focus, self.config.capture_mode);
+            overlay.show(image, focus, &mut self.desk, index, now);
         }
 
         if session.iter().all(Option::is_none) {
@@ -285,58 +281,43 @@ impl App {
         log::info!("recaptured in {} ms", started.elapsed().as_millis());
     }
 
-    /// Fades the overlays out (flashing the ones `flash` picks, which were
-    /// copied) and returns the session's captures.
-    fn close_selection(&mut self, flash: Flash) -> Option<Vec<Option<RgbaImage>>> {
-        for (i, overlay) in self.overlays.iter_mut().enumerate() {
-            let flashes = match flash {
-                Flash::None => false,
-                Flash::One(index) => i == index,
-                Flash::All => true,
-            };
+    /// Seconds on the clock every overlay animates with.
+    fn now(&self) -> f64 {
+        self.clock.elapsed().as_secs_f64()
+    }
+
+    /// Fades the overlays out (flashing those showing part of `copied`) and
+    /// returns the session's captures.
+    fn close_selection(&mut self, copied: Option<DeskRect>) -> Option<Vec<Option<RgbaImage>>> {
+        for overlay in &mut self.overlays {
+            let (p, s) = (overlay.monitor_position(), overlay.monitor_size());
+            let flashes = copied.is_some_and(|r| {
+                i64::from(r.x) < i64::from(p.x) + i64::from(s.width)
+                    && i64::from(p.x) < i64::from(r.x) + i64::from(r.w)
+                    && i64::from(r.y) < i64::from(p.y) + i64::from(s.height)
+                    && i64::from(p.y) < i64::from(r.y) + i64::from(r.h)
+            });
             overlay.close(flashes);
         }
         self.session.take()
     }
 
-    /// The selection being moved on overlay `from` left its monitor: give it
-    /// to the overlay under the pointer, which keeps moving it.
-    fn hand_off_move(&mut self, from: usize, size_px: [u32; 2], grab_px: [f32; 2]) {
-        let Some(cursor) = platform::cursor_position() else {
-            return;
-        };
-        let Some(to) = monitor_at(&self.overlay_monitor_keys(), cursor) else {
-            return; // Between monitors: keep it where it is.
-        };
-        if to == from || !self.overlays[to].is_visible() {
-            return;
-        }
-        // The source window holds the mouse capture while the button is down;
-        // release it so the target window gets the pointer.
-        platform::release_mouse_capture();
-        self.overlays[from].drop_selection();
-        self.overlays[to].adopt_move(size_px, grab_px);
-    }
-
-    /// Applies a capture mode to every overlay and remembers it.
-    fn set_mode(&mut self, mode: CaptureMode) {
-        for overlay in &mut self.overlays {
-            overlay.set_mode(mode);
-        }
+    /// Remembers the capture mode the user switched to.
+    fn mode_changed(&mut self, mode: CaptureMode) {
         if self.config.capture_mode != mode {
             self.config.capture_mode = mode;
             self.store_config();
         }
     }
 
-    /// Copies every monitor in one image, laid out as the monitors are.
-    fn finish_all(&mut self) {
+    /// Copies `rect` of the desktop: the monitors it touches, cut together.
+    fn finish(&mut self, rect: DeskRect) {
         let positions: Vec<(i32, i32)> = self
             .overlays
             .iter()
             .map(|o| (o.monitor_position().x, o.monitor_position().y))
             .collect();
-        let Some(captures) = self.close_selection(Flash::All) else {
+        let Some(captures) = self.close_selection(Some(rect)) else {
             return;
         };
         let parts: Vec<((i32, i32), RgbaImage)> = positions
@@ -346,19 +327,15 @@ impl App {
             .collect();
         self.spawn_export(move || {
             let refs: Vec<((i32, i32), &RgbaImage)> = parts.iter().map(|(p, c)| (*p, c)).collect();
-            compose_all(&refs)
+            let image = crop_desktop(&refs, rect);
+            let whole = PxRect {
+                x: 0,
+                y: 0,
+                w: image.width(),
+                h: image.height(),
+            };
+            Some(Session::new(image).export(whole))
         });
-    }
-
-    fn finish(&mut self, index: usize, rect: PxRect) {
-        let capture = self
-            .close_selection(Flash::One(index))
-            .and_then(|mut captures| captures.get_mut(index).and_then(Option::take));
-        let Some(capture) = capture else {
-            log::error!("selection finished on a monitor without a capture");
-            return;
-        };
-        self.spawn_export(move || Some(Session::new(capture).export(rect)));
     }
 
     /// Builds the image on a worker thread, then copies and maybe saves it.
@@ -495,18 +472,25 @@ impl ApplicationHandler<AppEvent> for App {
             return;
         };
         if matches!(event, WindowEvent::CloseRequested) {
-            self.close_selection(Flash::None);
+            self.close_selection(None);
             return;
         }
-        match self.overlays[index].on_window_event(&event) {
-            Some(OverlayOutcome::Selected(rect)) => self.finish(index, rect),
-            Some(OverlayOutcome::SelectedAll) => self.finish_all(),
-            Some(OverlayOutcome::ModeChanged(mode)) => self.set_mode(mode),
-            Some(OverlayOutcome::MovedOut { size_px, grab_px }) => {
-                self.hand_off_move(index, size_px, grab_px);
+        let revision = self.desk.revision();
+        let now = self.now();
+        let outcome = self.overlays[index].on_window_event(&event, &mut self.desk, index, now);
+        if self.desk.revision() != revision {
+            // The shared selection changed: every monitor shows its part.
+            for (i, overlay) in self.overlays.iter().enumerate() {
+                if i != index {
+                    overlay.request_redraw();
+                }
             }
+        }
+        match outcome {
+            Some(OverlayOutcome::Copy(rect)) => self.finish(rect),
+            Some(OverlayOutcome::ModeChanged(mode)) => self.mode_changed(mode),
             Some(OverlayOutcome::Cancelled) => {
-                self.close_selection(Flash::None);
+                self.close_selection(None);
             }
             None => {}
         }
@@ -561,17 +545,6 @@ mod tests {
     fn overlay_without_capture_gets_none() {
         let assigned = assign_captures(&[(0, 0), (1920, 0)], vec![cap(0, 0, 1)]);
         assert_eq!(tags(&assigned), vec![Some(1), None]);
-    }
-
-    #[test]
-    fn finds_the_monitor_under_a_point() {
-        let monitors = [(0, 0, 3440, 1440), (-1920, 357, 1920, 1080)];
-        assert_eq!(monitor_at(&monitors, (100, 100)), Some(0));
-        assert_eq!(monitor_at(&monitors, (-1, 400)), Some(1));
-        assert_eq!(monitor_at(&monitors, (-1920, 357)), Some(1));
-        // Edges are exclusive; the gap above the left monitor is nobody's.
-        assert_eq!(monitor_at(&monitors, (3440, 100)), None);
-        assert_eq!(monitor_at(&monitors, (-100, 100)), None);
     }
 
     #[test]

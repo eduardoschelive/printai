@@ -1,10 +1,10 @@
-//! The overlay's UI for one frame: frozen capture, dimming, the capture-mode
-//! bar, the selection, hints, and the confirm/cancel toolbar, with the open,
-//! switch and close animations. Independent of windows and GPU so it can be
-//! tested headless.
+//! One monitor's overlay for one frame: the frozen capture, the dimmed part of
+//! the shared desktop selection that falls on this monitor, the capture-mode
+//! bar, hints and the confirm/cancel toolbar, with the open, switch and close
+//! animations. Independent of windows and GPU so it can be tested headless.
 
 use crate::anim::{Tween, progress};
-use crate::geometry::{PxRect, points_to_image_px, selection_rect};
+use crate::desktop::{DeskRect, Desktop};
 use egui::epaint::{RectShape, Shadow};
 use egui::{
     Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Key, Painter, PointerButton, Pos2, Rect,
@@ -39,7 +39,6 @@ const OPEN_TIME: f32 = 0.16;
 const CLOSE_TIME: f32 = 0.14;
 const FLASH_TIME: f32 = 0.22;
 const SWITCH_TIME: f32 = 0.24;
-const MORPH_TIME: f32 = 0.2;
 const POP_TIME: f32 = 0.18;
 const HINT_TIME: f32 = 0.15;
 const HOVER_TIME: f32 = 0.12;
@@ -81,21 +80,13 @@ impl CaptureMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverlayOutcome {
-    /// Copy this rectangle of this monitor's capture.
-    Selected(PxRect),
-    /// Copy every monitor in one image.
-    SelectedAll,
+    /// Copy this rectangle of the desktop.
+    Copy(DeskRect),
     Cancelled,
-    /// The user picked another mode; applies to every overlay.
+    /// The user picked another mode (already applied to the desktop).
     ModeChanged(CaptureMode),
-    /// The selection being moved left this monitor: hand it to the monitor
-    /// under the pointer (`adopt_move`). Sizes are in capture pixels.
-    MovedOut {
-        size_px: [u32; 2],
-        grab_px: [f32; 2],
-    },
 }
 
 /// What one overlay frame shows.
@@ -107,7 +98,10 @@ pub struct OverlayView<'a> {
     pub image_size: [u32; 2],
     /// The top-left part of the capture the window shows at 1:1.
     pub view_px: [u32; 2],
-    pub mode: CaptureMode,
+    /// This overlay's monitor: its index in the desktop and its top-left
+    /// corner in global physical pixels.
+    pub monitor: usize,
+    pub origin: Pos2,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -198,27 +192,9 @@ pub fn hint(mode: CaptureMode, has_selection: bool) -> &'static str {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Selection {
-    /// A rectangle of this monitor: window points and capture pixels.
-    Region(Rect, PxRect),
-    /// Every monitor.
-    All,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
 enum Pressed {
     Toolbar(ToolbarButton),
     Mode(CaptureMode),
-}
-
-/// A selection being dragged to a new place, in capture pixels.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct Moving {
-    size_px: [u32; 2],
-    /// Where the pointer holds the selection, from its top-left.
-    grab_px: [f32; 2],
-    /// `MovedOut` was already reported for the current exit.
-    reported_out: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -230,72 +206,25 @@ struct Closing {
     finished: bool,
 }
 
-/// Animation state; survives mode switches, reset when the overlay opens.
+/// One overlay's own state: the button a press started on and its
+/// animations. The selection itself lives in the shared `Desktop`.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
-struct Anim {
+pub struct OverlayState {
+    pressed: Option<Pressed>,
+    /// A drag or move started on this monitor's window.
+    dragging_here: bool,
     opened_at: Option<f64>,
     closing: Option<Closing>,
     pill: Option<Tween<Rect>>,
-    highlight: Option<Tween<Rect>>,
     tools_since: Option<f64>,
     hint: Option<(&'static str, f64)>,
 }
 
-/// The selection in progress (window points) plus animation state.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct SelectionState {
-    drag_start: Option<Pos2>,
-    drag_now: Option<Pos2>,
-    /// The finished selection waiting for confirm.
-    selected: Option<Selection>,
-    /// The button the current press started on.
-    pressed: Option<Pressed>,
-    moving: Option<Moving>,
-    anim: Anim,
-}
-
-impl SelectionState {
-    /// The region waiting for confirm, in capture pixels.
-    pub fn selected(&self) -> Option<PxRect> {
-        match self.selected {
-            Some(Selection::Region(_, px)) => Some(px),
-            _ => None,
-        }
-    }
-
-    pub fn has_selection(&self) -> bool {
-        self.selected.is_some()
-    }
-
-    /// Drops the selection and any drag, keeping animations running.
-    pub fn clear_selection(&mut self) {
-        self.drag_start = None;
-        self.drag_now = None;
-        self.selected = None;
-        self.pressed = None;
-        self.moving = None;
-    }
-
-    /// Continues moving a selection that another monitor handed over (see
-    /// `OverlayOutcome::MovedOut`); it lands where the button is released.
-    pub fn adopt_move(&mut self, size_px: [u32; 2], grab_px: [f32; 2]) {
-        self.clear_selection();
-        self.moving = Some(Moving {
-            size_px,
-            grab_px,
-            reported_out: false,
-        });
-    }
-
-    /// Dragging a new rectangle or moving the selection.
-    fn is_dragging(&self) -> bool {
-        self.moving.is_some() || (self.drag_start.is_some() && self.pressed.is_none())
-    }
-
+impl OverlayState {
     /// Starts the close animation; input is ignored from now on.
     pub fn begin_close(&mut self, flash: bool) {
-        if self.anim.closing.is_none() {
-            self.anim.closing = Some(Closing {
+        if self.closing.is_none() {
+            self.closing = Some(Closing {
                 start: None,
                 flash,
                 finished: false,
@@ -304,48 +233,72 @@ impl SelectionState {
     }
 
     pub fn is_closing(&self) -> bool {
-        self.anim.closing.is_some()
+        self.closing.is_some()
     }
 
     /// The close animation has played to the end; hide the window.
     pub fn close_finished(&self) -> bool {
-        self.anim.closing.is_some_and(|c| c.finished)
+        self.closing.is_some_and(|c| c.finished)
+    }
+}
+
+/// Local window points ↔ global desktop pixels for one monitor.
+#[derive(Clone, Copy)]
+struct Mapping {
+    screen: Rect,
+    origin: Pos2,
+    px_per_point: Vec2,
+}
+
+impl Mapping {
+    fn new(screen: Rect, view: &OverlayView) -> Self {
+        let px_per_point = vec2(
+            view.view_px[0] as f32 / screen.width(),
+            view.view_px[1] as f32 / screen.height(),
+        );
+        Self {
+            screen,
+            origin: view.origin,
+            px_per_point,
+        }
     }
 
-    fn outcome(&self) -> Option<OverlayOutcome> {
-        match self.selected? {
-            Selection::Region(_, px) => Some(OverlayOutcome::Selected(px)),
-            Selection::All => Some(OverlayOutcome::SelectedAll),
-        }
+    fn to_global(self, p: Pos2) -> Pos2 {
+        self.origin + (p - self.screen.min) * self.px_per_point
+    }
+
+    fn to_local(self, g: Pos2) -> Pos2 {
+        self.screen.min + (g - self.origin) / self.px_per_point
+    }
+
+    fn rect_to_local(self, r: Rect) -> Rect {
+        Rect::from_min_max(self.to_local(r.min), self.to_local(r.max))
     }
 }
 
 /// Draws one overlay frame and reports what the user did.
 ///
-/// - Area: left drag selects; a stray click keeps the previous selection.
-/// - Screen: a click selects this whole monitor.
-/// - All screens: a click selects every monitor.
-///
-/// A selection waits for confirm: the ✓ button or Enter returns `Selected` /
-/// `SelectedAll`; ✕, Esc or right click returns `Cancelled`. The mode bar or
-/// keys 1/2/3 return `ModeChanged`. After `begin_close` input is ignored and
-/// the close animation plays until `close_finished`.
+/// Pointer input goes to the shared `desk` in global pixels, so a drag can
+/// cross monitors: the window where a drag started keeps receiving the
+/// pointer even outside its monitor. The ✓ button or Enter returns `Copy`;
+/// ✕, Esc or right click returns `Cancelled`; the mode bar or keys 1/2/3
+/// switch mode. `now` is a clock shared by every overlay, in seconds. After
+/// `begin_close` input is ignored and the close animation plays.
 pub fn overlay_ui(
     ui: &mut egui::Ui,
-    state: &mut SelectionState,
+    state: &mut OverlayState,
+    desk: &mut Desktop,
     view: &OverlayView,
+    now: f64,
 ) -> Option<OverlayOutcome> {
-    let screen = ui.ctx().content_rect();
-    let now = ui.ctx().input(|i| i.time);
+    let map = Mapping::new(ui.ctx().content_rect(), view);
     let input = if state.is_closing() {
         Input::default()
     } else {
         read_input(ui.ctx())
     };
-
-    let outcome = handle_input(state, &input, screen, view);
-    let animating = paint(ui, state, &input, screen, view, now);
-    if animating {
+    let outcome = handle_input(state, desk, &input, map, view);
+    if paint(ui, state, desk, &input, map, view, now) {
         ui.ctx().request_repaint();
     }
     outcome
@@ -379,177 +332,88 @@ fn read_input(ctx: &egui::Context) -> Input {
     })
 }
 
-/// Points → capture pixels through the 1:1 view.
-fn to_px(p: Pos2, screen: Rect, view_px: [u32; 2]) -> [f32; 2] {
-    points_to_image_px((p - screen.min).to_pos2(), screen.size(), view_px)
-}
-
-/// Capture pixels → points; the inverse of `to_px`.
-fn to_points(px: [f32; 2], screen: Rect, view_px: [u32; 2]) -> Pos2 {
-    screen.min
-        + vec2(
-            px[0] * screen.width() / view_px[0] as f32,
-            px[1] * screen.height() / view_px[1] as f32,
-        )
-}
-
-/// Places a moving selection under the pointer at `p`, kept on the capture.
-fn moved_selection(moving: &Moving, p: Pos2, screen: Rect, view: &OverlayView) -> Selection {
-    let pointer = to_px(p, screen, view.view_px);
-    let w = moving.size_px[0].min(view.image_size[0]);
-    let h = moving.size_px[1].min(view.image_size[1]);
-    let max_x = (view.image_size[0] - w) as f32;
-    let max_y = (view.image_size[1] - h) as f32;
-    let x = (pointer[0] - moving.grab_px[0]).clamp(0.0, max_x).round();
-    let y = (pointer[1] - moving.grab_px[1]).clamp(0.0, max_y).round();
-    let px = PxRect {
-        x: x as u32,
-        y: y as u32,
-        w,
-        h,
-    };
-    let rect = Rect::from_min_max(
-        to_points([x, y], screen, view.view_px),
-        to_points([x + w as f32, y + h as f32], screen, view.view_px),
-    );
-    Selection::Region(rect, px)
-}
-
-fn toolbar_for(state: &SelectionState, screen: Rect) -> Option<Toolbar> {
-    if state.drag_start.is_some() || state.moving.is_some() {
+/// This monitor's toolbar, if the selection's toolbar is shown here.
+fn toolbar_here(desk: &Desktop, map: Mapping, view: &OverlayView) -> Option<Toolbar> {
+    if desk.is_dragging() || desk.toolbar_monitor() != Some(view.monitor) {
         return None;
     }
-    match state.selected? {
-        Selection::Region(rect, _) => Some(toolbar(rect, screen)),
-        Selection::All => Some(toolbar(screen, screen)),
-    }
+    let sel = map.rect_to_local(desk.selection()?);
+    Some(toolbar(sel.intersect(map.screen), map.screen))
 }
 
 fn handle_input(
-    state: &mut SelectionState,
+    state: &mut OverlayState,
+    desk: &mut Desktop,
     input: &Input,
-    screen: Rect,
+    map: Mapping,
     view: &OverlayView,
 ) -> Option<OverlayOutcome> {
     if input.escape || input.right_click {
-        state.clear_selection();
+        desk.clear();
         return Some(OverlayOutcome::Cancelled);
     }
-    if let Some(new_mode) = input.mode_key {
-        state.clear_selection();
-        return Some(OverlayOutcome::ModeChanged(new_mode));
+    if let Some(mode) = input.mode_key {
+        desk.set_mode(mode);
+        return Some(OverlayOutcome::ModeChanged(mode));
     }
     if input.enter
-        && let Some(outcome) = state.outcome()
+        && let Some(rect) = desk.confirm()
     {
-        return Some(outcome);
+        return Some(OverlayOutcome::Copy(rect));
     }
 
-    if let Some(moving) = state.moving.as_mut() {
-        if input.released {
-            state.moving = None;
-            return None;
-        }
-        let out = input.hover.is_none() || input.pos.is_some_and(|p| !screen.contains(p));
-        if out {
-            if moving.reported_out {
-                return None;
-            }
-            moving.reported_out = true;
-            return Some(OverlayOutcome::MovedOut {
-                size_px: moving.size_px,
-                grab_px: moving.grab_px,
-            });
-        }
-        moving.reported_out = false;
-        let moving = *moving;
-        if let Some(p) = input.pos {
-            state.selected = Some(moved_selection(&moving, p, screen, view));
-        }
-        return None;
+    // Pointer position, in global pixels. While a drag started here, this
+    // window keeps getting the pointer even past its monitor's edge.
+    if input.hover.is_some() || state.dragging_here {
+        desk.pointer_moved(view.monitor, input.pos.map(|p| map.to_global(p)));
+    } else {
+        desk.pointer_moved(view.monitor, None);
     }
 
-    let bar = toolbar_for(state, screen);
+    let bar = toolbar_here(desk, map, view);
     if input.pressed
         && let Some(p) = input.pos
     {
-        state.pressed = mode_bar_hit(screen, p)
-            .map(Pressed::Mode)
-            .or_else(|| bar.and_then(|b| b.hit(p)).map(Pressed::Toolbar));
-        let grabbed = match state.selected {
-            Some(Selection::Region(rect, px))
-                if view.mode == CaptureMode::Area && rect.contains(p) =>
-            {
-                Some(px)
-            }
-            _ => None,
-        };
-        match (state.pressed, grabbed) {
-            (Some(_), _) => {}
-            (None, Some(px)) => {
-                let at = to_px(p, screen, view.view_px);
-                state.moving = Some(Moving {
-                    size_px: [px.w, px.h],
-                    grab_px: [at[0] - px.x as f32, at[1] - px.y as f32],
-                    reported_out: false,
-                });
-                return None;
-            }
-            (None, None) => {
-                state.drag_start = Some(p);
-                state.drag_now = Some(p);
-            }
+        // The toolbar is drawn over the mode bar, so it wins where they overlap.
+        state.pressed = bar
+            .and_then(|b| b.hit(p))
+            .map(Pressed::Toolbar)
+            .or_else(|| mode_bar_hit(map.screen, p).map(Pressed::Mode));
+        if state.pressed.is_none() {
+            desk.press(map.to_global(p));
+            state.dragging_here = desk.is_dragging();
         }
-    } else if state.drag_start.is_some() && input.pos.is_some() {
-        state.drag_now = input.pos;
     }
 
     if !input.released {
         return None;
     }
-    let (start, end) = (state.drag_start.take(), state.drag_now.take());
     match state.pressed.take() {
-        Some(Pressed::Mode(m)) => {
-            if input.pos.and_then(|p| mode_bar_hit(screen, p)) == Some(m) {
-                state.clear_selection();
-                return Some(OverlayOutcome::ModeChanged(m));
+        Some(Pressed::Mode(mode)) => {
+            if input.pos.and_then(|p| mode_bar_hit(map.screen, p)) == Some(mode) {
+                desk.set_mode(mode);
+                return Some(OverlayOutcome::ModeChanged(mode));
             }
         }
         Some(Pressed::Toolbar(button)) => {
             if bar.zip(input.pos).and_then(|(b, p)| b.hit(p)) == Some(button) {
                 return match button {
-                    ToolbarButton::Confirm => state.outcome(),
+                    ToolbarButton::Confirm => desk.confirm().map(OverlayOutcome::Copy),
                     ToolbarButton::Cancel => {
-                        state.clear_selection();
+                        desk.clear();
                         Some(OverlayOutcome::Cancelled)
                     }
                 };
             }
         }
-        None => match view.mode {
-            CaptureMode::Area => {
-                if let (Some(a), Some(b)) = (start, end)
-                    && let Some(px) = selection_rect(
-                        to_px(a, screen, view.view_px),
-                        to_px(b, screen, view.view_px),
-                        view.image_size,
-                    )
-                {
-                    state.selected = Some(Selection::Region(Rect::from_two_pos(a, b), px));
-                }
+        None => {
+            if let Some(p) = input.pos
+                && state.dragging_here
+            {
+                desk.release(map.to_global(p));
             }
-            CaptureMode::Screen if start.is_some() => {
-                let full = PxRect {
-                    x: 0,
-                    y: 0,
-                    w: view.image_size[0],
-                    h: view.image_size[1],
-                };
-                state.selected = Some(Selection::Region(screen, full));
-            }
-            CaptureMode::AllScreens if start.is_some() => state.selected = Some(Selection::All),
-            _ => {}
-        },
+            state.dragging_here = false;
+        }
     }
     None
 }
@@ -557,23 +421,26 @@ fn handle_input(
 /// Draws the frame; returns whether an animation is still running.
 fn paint(
     ui: &egui::Ui,
-    state: &mut SelectionState,
+    state: &mut OverlayState,
+    desk: &mut Desktop,
     input: &Input,
-    screen: Rect,
+    map: Mapping,
     view: &OverlayView,
     now: f64,
 ) -> bool {
     let ctx = ui.ctx();
     let painter = ui.painter();
+    let screen = map.screen;
+    let mode = desk.mode();
     let mut animating = false;
 
     // Opening / closing envelope.
-    let opened_at = *state.anim.opened_at.get_or_insert(now);
+    let opened_at = *state.opened_at.get_or_insert(now);
     let open = progress(opened_at, now, OPEN_TIME);
     animating |= open < 1.0;
     let mut fade = open;
     let mut flash = 0.0;
-    if let Some(closing) = state.anim.closing.as_mut() {
+    if let Some(closing) = state.closing.as_mut() {
         let start = *closing.start.get_or_insert(now);
         let close = progress(start, now, CLOSE_TIME);
         fade *= 1.0 - close;
@@ -585,58 +452,67 @@ fn paint(
     }
 
     // The frozen capture: identical to the screen, so it never fades.
-    let view_uv = Rect::from_min_max(
-        pos2(0.0, 0.0),
-        pos2(
-            view.view_px[0] as f32 / view.image_size[0] as f32,
-            view.view_px[1] as f32 / view.image_size[1] as f32,
-        ),
-    );
+    let view_uv = Rect::from_min_max(pos2(0.0, 0.0), view_uv_max(view).to_pos2());
     painter.image(view.capture.id(), screen, view_uv, Color32::WHITE);
 
-    // What is highlighted, morphing between targets.
-    let dragging = state.is_dragging();
-    let nothing = Rect::from_center_size(screen.center(), Vec2::ZERO);
-    let (target, whole) = highlight_target(state, input, screen, view, dragging);
-    let highlight = state
-        .anim
-        .highlight
-        .get_or_insert_with(|| Tween::new(target.unwrap_or(nothing)));
-    if dragging {
-        highlight.snap(target.unwrap_or(nothing));
-    } else {
-        highlight.set(target.unwrap_or(nothing), now, MORPH_TIME);
-    }
-    animating |= highlight.is_animating(now);
-    let hole = highlight.value(now);
-    paint_dim(painter, screen, hole, fade);
-    if hole.area() >= 1.0 {
-        if whole {
-            let stroke = Stroke::new(2.0, ACCENT.gamma_multiply(fade));
-            painter.rect_stroke(hole, 0.0, stroke, StrokeKind::Inside);
+    // The shared highlight, mapped onto this monitor.
+    let highlight = desk.highlight(now).map(|r| map.rect_to_local(r));
+    animating |= desk.is_animating(now);
+    let hole = highlight.map_or(Rect::NOTHING, |r| r.intersect(screen));
+    paint_dim(
+        painter,
+        screen,
+        if hole.is_positive() {
+            hole
         } else {
-            let stroke = Stroke::new(1.0, Color32::WHITE.gamma_multiply(fade));
-            painter.rect_stroke(hole, 0.0, stroke, StrokeKind::Outside);
-            paint_size_label(painter, state, view, screen, hole, dragging, fade);
+            Rect::NOTHING
+        },
+        fade,
+    );
+    if let Some(rect) = highlight
+        && hole.is_positive()
+    {
+        match mode {
+            CaptureMode::Area => {
+                let stroke = Stroke::new(1.0, Color32::WHITE.gamma_multiply(fade));
+                painter.rect_stroke(rect, 0.0, stroke, StrokeKind::Outside);
+            }
+            CaptureMode::Screen => {
+                let stroke = Stroke::new(2.0, ACCENT.gamma_multiply(fade));
+                painter.rect_stroke(rect, 0.0, stroke, StrokeKind::Inside);
+            }
+            CaptureMode::AllScreens => {
+                let stroke = Stroke::new(2.0, ACCENT.gamma_multiply(fade));
+                painter.rect_stroke(screen, 0.0, stroke, StrokeKind::Inside);
+            }
         }
     }
-    if flash > 0.0 {
-        let area = if hole.area() >= 1.0 { hole } else { screen };
-        painter.rect_filled(area, 0.0, Color32::WHITE.gamma_multiply(0.55 * flash));
+    if mode == CaptureMode::Area
+        && desk.label_monitor() == Some(view.monitor)
+        && let Some(rect) = desk.current_rect()
+    {
+        let size = DeskRect::covering(rect);
+        paint_size_label(painter, screen, map.rect_to_local(rect), size, fade);
+    }
+    if flash > 0.0 && hole.is_positive() {
+        painter.rect_filled(hole, 0.0, Color32::WHITE.gamma_multiply(0.55 * flash));
     }
 
     // Cursor.
-    let bar = toolbar_for(state, screen);
+    let bar = toolbar_here(desk, map, view);
     let hovered_tool = bar.zip(input.hover).and_then(|(b, p)| b.hit(p));
-    let hovered_mode = input.hover.and_then(|p| mode_bar_hit(screen, p));
-    let over_selection = view.mode == CaptureMode::Area
-        && matches!((state.selected, input.hover),
-            (Some(Selection::Region(rect, _)), Some(p)) if rect.contains(p));
+    let hovered_mode = input
+        .hover
+        .filter(|_| hovered_tool.is_none())
+        .and_then(|p| mode_bar_hit(screen, p));
+    let over_selection = mode == CaptureMode::Area
+        && matches!((desk.selection(), input.hover),
+            (Some(sel), Some(p)) if sel.contains(map.to_global(p)));
     ctx.set_cursor_icon(if hovered_tool.is_some() || hovered_mode.is_some() {
         CursorIcon::PointingHand
-    } else if state.moving.is_some() || (over_selection && state.drag_start.is_none()) {
+    } else if desk.is_moving() || (over_selection && !desk.is_dragging()) {
         CursorIcon::Move
-    } else if view.mode == CaptureMode::Area {
+    } else if mode == CaptureMode::Area {
         CursorIcon::Crosshair
     } else {
         CursorIcon::Default
@@ -644,11 +520,8 @@ fn paint(
 
     // Mode bar: slides down into place while opening; the pill slides between modes.
     let drop = vec2(0.0, -8.0 * (1.0 - open));
-    let target_pill = mode_button(screen, view.mode);
-    let pill = state
-        .anim
-        .pill
-        .get_or_insert_with(|| Tween::new(target_pill));
+    let target_pill = mode_button(screen, mode);
+    let pill = state.pill.get_or_insert_with(|| Tween::new(target_pill));
     pill.set(target_pill, now, SWITCH_TIME);
     animating |= pill.is_animating(now);
     let pill_rect = pill.value(now).translate(drop);
@@ -657,6 +530,7 @@ fn paint(
         painter,
         screen,
         view,
+        mode,
         pill_rect,
         hovered_mode,
         drop,
@@ -664,24 +538,24 @@ fn paint(
     );
 
     // Toolbar pops in when a selection appears.
-    match (bar, state.anim.tools_since) {
-        (Some(_), None) => state.anim.tools_since = Some(now),
-        (None, Some(_)) => state.anim.tools_since = None,
+    match (bar, state.tools_since) {
+        (Some(_), None) => state.tools_since = Some(now),
+        (None, Some(_)) => state.tools_since = None,
         _ => {}
     }
-    if let (Some(bar), Some(since)) = (bar, state.anim.tools_since) {
+    if let (Some(bar), Some(since)) = (bar, state.tools_since) {
         let pop = progress(since, now, POP_TIME);
         animating |= pop < 1.0;
         paint_toolbar(ctx, painter, screen, view, bar, hovered_tool, pop, fade);
     }
 
     // Hint fades in whenever its text changes.
-    if !dragging {
-        let text = hint(view.mode, state.has_selection());
-        let since = match state.anim.hint {
+    if !desk.is_dragging() {
+        let text = hint(mode, desk.has_selection());
+        let since = match state.hint {
             Some((current, since)) if current == text => since,
             _ => {
-                state.anim.hint = Some((text, now));
+                state.hint = Some((text, now));
                 now
             }
         };
@@ -691,33 +565,6 @@ fn paint(
     }
 
     animating
-}
-
-/// The rectangle to keep undimmed, and whether it is a whole monitor.
-fn highlight_target(
-    state: &SelectionState,
-    input: &Input,
-    screen: Rect,
-    view: &OverlayView,
-    dragging: bool,
-) -> (Option<Rect>, bool) {
-    match view.mode {
-        CaptureMode::Area => {
-            let rect = match (state.drag_start, state.drag_now) {
-                (Some(a), Some(b)) if dragging => Some(Rect::from_two_pos(a, b)),
-                _ => match state.selected {
-                    Some(Selection::Region(rect, _)) => Some(rect),
-                    _ => None,
-                },
-            };
-            (rect, false)
-        }
-        CaptureMode::Screen => {
-            let on = state.selected.is_some() || input.hover.is_some();
-            (on.then_some(screen), true)
-        }
-        CaptureMode::AllScreens => (Some(screen), true),
-    }
 }
 
 /// Dims everything except `hole`, with four bands.
@@ -740,45 +587,18 @@ fn paint_dim(painter: &Painter, screen: Rect, hole: Rect, fade: f32) {
     }
 }
 
-fn paint_size_label(
-    painter: &Painter,
-    state: &SelectionState,
-    view: &OverlayView,
-    screen: Rect,
-    hole: Rect,
-    dragging: bool,
-    fade: f32,
-) {
-    let px = match (state.drag_start, state.drag_now, state.selected) {
-        (Some(a), Some(b), _) if dragging => selection_rect(
-            to_px(a, screen, view.view_px),
-            to_px(b, screen, view.view_px),
-            view.image_size,
-        ),
-        (_, _, Some(Selection::Region(_, px))) => Some(px),
-        _ => None,
-    };
-    let Some(px) = px else { return };
-    let (anchor, at) = if hole.min.y - screen.min.y > 20.0 {
-        (Align2::LEFT_BOTTOM, hole.left_top() + vec2(0.0, -5.0))
+fn paint_size_label(painter: &Painter, screen: Rect, rect: Rect, size: DeskRect, fade: f32) {
+    let (anchor, at) = if rect.min.y - screen.min.y > 20.0 {
+        (Align2::LEFT_BOTTOM, rect.left_top() + vec2(0.0, -5.0))
     } else {
-        (Align2::LEFT_TOP, hole.left_top() + vec2(5.0, 5.0))
+        (Align2::LEFT_TOP, rect.left_top() + vec2(5.0, 5.0))
     };
-    let text = format!("{} × {}", px.w, px.h);
-    painter.text(
-        at + vec2(0.0, 1.0),
-        anchor,
-        &text,
-        FontId::proportional(12.0),
-        Color32::from_black_alpha((160.0 * fade) as u8),
-    );
-    painter.text(
-        at,
-        anchor,
-        text,
-        FontId::proportional(12.0),
-        Color32::WHITE.gamma_multiply(fade),
-    );
+    let at = pos2(at.x.max(screen.min.x + 4.0), at.y);
+    let text = format!("{} × {}", size.w, size.h);
+    let font = FontId::proportional(12.0);
+    let shadow = Color32::from_black_alpha((160.0 * fade) as u8);
+    painter.text(at + vec2(0.0, 1.0), anchor, &text, font.clone(), shadow);
+    painter.text(at, anchor, text, font, Color32::WHITE.gamma_multiply(fade));
 }
 
 /// A frosted panel: shadow, the blurred capture behind it, a dark tint and a
@@ -822,6 +642,7 @@ fn paint_mode_bar(
     painter: &Painter,
     screen: Rect,
     view: &OverlayView,
+    current: CaptureMode,
     pill: Rect,
     hovered: Option<CaptureMode>,
     drop: Vec2,
@@ -837,7 +658,7 @@ fn paint_mode_bar(
             hovered == Some(mode),
             HOVER_TIME,
         );
-        if hover > 0.0 && mode != view.mode {
+        if hover > 0.0 && mode != current {
             painter.rect_filled(rect, BUTTON_RADIUS, HOVER.gamma_multiply(hover * fade));
         }
     }
@@ -1045,28 +866,32 @@ mod tests {
     use super::*;
     use egui::{Event, Key, Modifiers, PointerButton, RawInput, Rect, pos2, vec2};
 
-    const IMAGE: [u32; 2] = [200, 200];
-
+    /// One overlay window over a desktop of two monitors (in global pixels):
+    /// monitor 0 is 200x200 at (0,0); monitor 1 is 200x200 to its left. The
+    /// window is 100x100 points, so 2 px per point.
     struct Harness {
         ctx: egui::Context,
         texture: egui::TextureHandle,
-        state: SelectionState,
-        screen: egui::Vec2,
-        view: [u32; 2],
-        mode: CaptureMode,
-        /// Input time of the next frame; `None` lets egui pick.
-        time: Option<f64>,
+        state: OverlayState,
+        desk: Desktop,
+        monitor: usize,
+        time: f64,
         repaint_requested: bool,
+    }
+
+    fn monitors() -> Vec<Rect> {
+        vec![
+            Rect::from_min_size(pos2(0., 0.), vec2(200., 200.)),
+            Rect::from_min_size(pos2(-200., 0.), vec2(200., 200.)),
+        ]
     }
 
     impl Harness {
         fn new() -> Self {
-            Self::with_view(vec2(100., 100.), IMAGE)
+            Self::on(0, CaptureMode::Area)
         }
 
-        /// A window of `screen` points showing the top-left `view` pixels of
-        /// the capture.
-        fn with_view(screen: egui::Vec2, view: [u32; 2]) -> Self {
+        fn on(monitor: usize, mode: CaptureMode) -> Self {
             let ctx = egui::Context::default();
             let texture = ctx.load_texture(
                 "capture",
@@ -1076,32 +901,40 @@ mod tests {
             Self {
                 ctx,
                 texture,
-                state: SelectionState::default(),
-                screen,
-                view,
-                mode: CaptureMode::Area,
-                time: None,
+                state: OverlayState::default(),
+                desk: Desktop::new(monitors(), mode, None),
+                monitor,
+                time: 0.0,
                 repaint_requested: false,
             }
         }
 
         fn frame(&mut self, events: Vec<Event>) -> Option<OverlayOutcome> {
+            self.time += 0.01;
+            let time = self.time;
+            self.frame_at(time, events)
+        }
+
+        fn frame_at(&mut self, time: f64, events: Vec<Event>) -> Option<OverlayOutcome> {
+            self.time = time;
             let input = RawInput {
-                screen_rect: Some(Rect::from_min_size(pos2(0., 0.), self.screen)),
-                time: self.time,
+                screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(100., 100.))),
+                time: Some(time),
                 events,
                 ..Default::default()
             };
-            let mut outcome = None;
+            let origin = monitors()[self.monitor].min;
             let view = OverlayView {
                 capture: &self.texture,
                 blurred: &self.texture,
-                image_size: IMAGE,
-                view_px: self.view,
-                mode: self.mode,
+                image_size: [200, 200],
+                view_px: [200, 200],
+                monitor: self.monitor,
+                origin,
             };
+            let mut outcome = None;
             let output = self.ctx.run_ui(input, |ui| {
-                outcome = overlay_ui(ui, &mut self.state, &view);
+                outcome = overlay_ui(ui, &mut self.state, &mut self.desk, &view, time);
             });
             self.repaint_requested = output
                 .viewport_output
@@ -1109,11 +942,6 @@ mod tests {
                 .any(|v| v.repaint_delay.is_zero());
             output.drop_without_applying_deltas();
             outcome
-        }
-
-        fn frame_at(&mut self, time: f64, events: Vec<Event>) -> Option<OverlayOutcome> {
-            self.time = Some(time);
-            self.frame(events)
         }
     }
 
@@ -1148,37 +976,6 @@ mod tests {
         ]
     }
 
-    /// Drags from (10,10) to (50,40) points = image px (20,20)-(100,80).
-    fn select(h: &mut Harness) {
-        assert_eq!(
-            h.frame(vec![
-                moved(10., 10.),
-                button(10., 10., PointerButton::Primary, true)
-            ]),
-            None
-        );
-        assert_eq!(h.frame(vec![moved(50., 40.)]), None);
-        assert_eq!(
-            h.frame(vec![button(50., 40., PointerButton::Primary, false)]),
-            None
-        );
-    }
-
-    const SELECTED: PxRect = PxRect {
-        x: 20,
-        y: 20,
-        w: 80,
-        h: 60,
-    };
-
-    fn screen() -> Rect {
-        Rect::from_min_size(pos2(0., 0.), vec2(100., 100.))
-    }
-
-    fn selection_points() -> Rect {
-        Rect::from_min_max(pos2(10., 10.), pos2(50., 40.))
-    }
-
     fn drag(h: &mut Harness, from: (f32, f32), to: (f32, f32)) {
         h.frame(vec![
             moved(from.0, from.1),
@@ -1188,23 +985,56 @@ mod tests {
         h.frame(vec![button(to.0, to.1, PointerButton::Primary, false)]);
     }
 
-    fn in_mode(mode: CaptureMode) -> Harness {
-        let mut h = Harness::new();
-        h.mode = mode;
-        h
+    /// Drags (10,60)-(50,90) points = (20,120)-(100,180) global px, below the
+    /// mode bar.
+    fn select(h: &mut Harness) {
+        drag(h, (10., 60.), (50., 90.));
+    }
+
+    const SELECTED: DeskRect = DeskRect {
+        x: 20,
+        y: 120,
+        w: 80,
+        h: 60,
+    };
+
+    fn screen() -> Rect {
+        Rect::from_min_size(pos2(0., 0.), vec2(100., 100.))
     }
 
     #[test]
-    fn dragging_inside_the_selection_moves_it() {
+    fn a_drag_selects_in_global_pixels() {
         let mut h = Harness::new();
         select(&mut h);
-        // Grab above the mode bar (y 16..48 on this small test screen).
-        drag(&mut h, (30., 12.), (40., 22.));
+        assert_eq!(h.desk.confirm(), Some(SELECTED));
+    }
+
+    #[test]
+    fn a_drag_continues_past_the_window_onto_the_next_monitor() {
+        // Starting on monitor 0 and dragging to x = -40 points (outside this
+        // window, which keeps the pointer while the button is down).
+        let mut h = Harness::new();
+        drag(&mut h, (30., 60.), (-40., 90.));
         assert_eq!(
-            h.state.selected(),
-            Some(PxRect {
-                x: 40,
-                y: 40,
+            h.desk.confirm(),
+            Some(DeskRect {
+                x: -80,
+                y: 120,
+                w: 140,
+                h: 60
+            })
+        );
+    }
+
+    #[test]
+    fn local_points_map_through_the_monitor_origin() {
+        let mut h = Harness::on(1, CaptureMode::Area);
+        select(&mut h);
+        assert_eq!(
+            h.desk.confirm(),
+            Some(DeskRect {
+                x: -180,
+                y: 120,
                 w: 80,
                 h: 60
             })
@@ -1212,65 +1042,116 @@ mod tests {
     }
 
     #[test]
-    fn moving_stays_on_screen() {
+    fn enter_copies_and_escape_cancels() {
         let mut h = Harness::new();
+        assert_eq!(h.frame(vec![key(Key::Enter)]), None);
         select(&mut h);
-        drag(&mut h, (30., 12.), (95., 98.));
         assert_eq!(
-            h.state.selected(),
-            Some(PxRect {
-                x: 120,
-                y: 140,
-                w: 80,
-                h: 60
-            })
+            h.frame(vec![key(Key::Enter)]),
+            Some(OverlayOutcome::Copy(SELECTED))
+        );
+        assert_eq!(
+            h.frame(vec![key(Key::Escape)]),
+            Some(OverlayOutcome::Cancelled)
+        );
+        assert_eq!(h.desk.confirm(), None);
+    }
+
+    #[test]
+    fn right_click_cancels() {
+        let mut h = Harness::new();
+        assert_eq!(
+            h.frame(vec![
+                moved(10., 10.),
+                button(10., 10., PointerButton::Secondary, true)
+            ]),
+            Some(OverlayOutcome::Cancelled)
         );
     }
 
     #[test]
-    fn a_click_inside_the_selection_keeps_it() {
+    fn the_confirm_button_copies() {
         let mut h = Harness::new();
         select(&mut h);
-        h.frame(click(30., 12.));
-        assert_eq!(h.state.selected(), Some(SELECTED));
+        let sel = Rect::from_min_max(pos2(10., 60.), pos2(50., 90.));
+        let c = toolbar(sel, screen()).confirm.center();
+        assert_eq!(
+            h.frame(click(c.x, c.y)),
+            Some(OverlayOutcome::Copy(SELECTED))
+        );
     }
 
     #[test]
-    fn moving_past_the_screen_edge_hands_the_selection_off() {
+    fn the_cancel_button_cancels() {
         let mut h = Harness::new();
         select(&mut h);
-        h.frame(vec![
-            moved(30., 12.),
-            button(30., 12., PointerButton::Primary, true),
-        ]);
-        // Grabbed 40x4 px from the selection's top-left; it's 80x60 px.
-        assert_eq!(
-            h.frame(vec![moved(150., 25.)]),
-            Some(OverlayOutcome::MovedOut {
-                size_px: [80, 60],
-                grab_px: [40., 4.],
-            })
-        );
-        // Reported once, not on every frame while outside.
-        assert_eq!(h.frame(vec![moved(160., 25.)]), None);
+        let sel = Rect::from_min_max(pos2(10., 60.), pos2(50., 90.));
+        let c = toolbar(sel, screen()).cancel.center();
+        assert_eq!(h.frame(click(c.x, c.y)), Some(OverlayOutcome::Cancelled));
     }
 
     #[test]
-    fn an_adopted_move_follows_the_pointer_and_lands_on_release() {
+    fn the_toolbar_is_only_on_the_monitor_holding_the_corner() {
+        // The selection sits on monitor 0; this window is monitor 1, so
+        // clicking where its toolbar would be (below the mode bar) does not
+        // confirm anything.
+        let mut h = Harness::on(1, CaptureMode::Area);
+        h.desk.pointer_moved(0, Some(pos2(20., 40.)));
+        h.desk.press(pos2(20., 40.));
+        h.desk.release(pos2(100., 80.));
+        let sel = Rect::from_min_max(pos2(10., 20.), pos2(50., 40.));
+        let c = toolbar(sel, screen()).confirm.center();
+        assert!(c.y > 48.0, "toolbar must not overlap the mode bar here");
+        assert_eq!(h.frame(click(c.x, c.y)), None);
+        assert_eq!(h.desk.confirm().map(|r| r.x), Some(20));
+    }
+
+    #[test]
+    fn the_mode_bar_switches_mode() {
         let mut h = Harness::new();
-        h.state.adopt_move([80, 60], [40., 30.]);
-        assert_eq!(h.frame(vec![moved(50., 50.)]), None);
+        let (mode, rect) = mode_bar(screen())[1];
+        let c = rect.center();
+        assert_eq!(mode, CaptureMode::Screen);
         assert_eq!(
-            h.frame(vec![button(50., 50., PointerButton::Primary, false)]),
-            None
+            h.frame(click(c.x, c.y)),
+            Some(OverlayOutcome::ModeChanged(CaptureMode::Screen))
         );
+        assert_eq!(h.desk.mode(), CaptureMode::Screen);
+    }
+
+    #[test]
+    fn number_keys_switch_mode() {
+        let mut h = Harness::new();
         assert_eq!(
-            h.state.selected(),
-            Some(PxRect {
-                x: 60,
-                y: 70,
-                w: 80,
-                h: 60
+            h.frame(vec![key(Key::Num3)]),
+            Some(OverlayOutcome::ModeChanged(CaptureMode::AllScreens))
+        );
+        assert_eq!(h.desk.mode(), CaptureMode::AllScreens);
+        assert_eq!(
+            h.frame(vec![key(Key::Num1)]),
+            Some(OverlayOutcome::ModeChanged(CaptureMode::Area))
+        );
+    }
+
+    #[test]
+    fn pressing_the_mode_bar_does_not_start_a_selection() {
+        let mut h = Harness::new();
+        let c = mode_bar(screen())[0].1.center();
+        drag(&mut h, (c.x, c.y), (90., 90.));
+        assert_eq!(h.desk.confirm(), None);
+    }
+
+    #[test]
+    fn screen_mode_click_selects_this_monitor() {
+        let mut h = Harness::on(1, CaptureMode::Screen);
+        h.frame(click(30., 70.));
+        assert_eq!(
+            h.desk.confirm(),
+            Some(DeskRect {
+                x: -200,
+                y: 0,
+                w: 200,
+                h: 200
             })
         );
     }
@@ -1309,106 +1190,25 @@ mod tests {
     }
 
     #[test]
-    fn switching_mode_keeps_the_overlay_state_but_drops_the_selection() {
-        let mut h = Harness::new();
-        select(&mut h);
-        h.state.clear_selection();
-        assert_eq!(h.state.selected(), None);
+    fn toolbar_goes_below_selection_when_there_is_room() {
+        let sel = Rect::from_min_max(pos2(200., 10.), pos2(500., 40.));
+        let t = toolbar(sel, Rect::from_min_size(pos2(0., 0.), vec2(1000., 1000.)));
+        assert!(t.cancel.min.y > 40. && t.confirm.min.y > 40.);
+        assert!(t.cancel.max.x < t.confirm.min.x);
+        assert!((t.confirm.max.x - 500.).abs() < 0.01);
     }
 
     #[test]
-    fn mode_bar_click_switches_mode() {
-        let mut h = Harness::new();
-        let bar = mode_bar(screen());
-        let c = bar[1].1.center();
-        assert_eq!(bar[1].0, CaptureMode::Screen);
-        assert_eq!(
-            h.frame(click(c.x, c.y)),
-            Some(OverlayOutcome::ModeChanged(CaptureMode::Screen))
-        );
-        assert_eq!(h.state.selected(), None);
-    }
-
-    #[test]
-    fn number_keys_switch_mode() {
-        let mut h = Harness::new();
-        assert_eq!(
-            h.frame(vec![key(Key::Num2)]),
-            Some(OverlayOutcome::ModeChanged(CaptureMode::Screen))
-        );
-        assert_eq!(
-            h.frame(vec![key(Key::Num3)]),
-            Some(OverlayOutcome::ModeChanged(CaptureMode::AllScreens))
-        );
-        assert_eq!(
-            h.frame(vec![key(Key::Num1)]),
-            Some(OverlayOutcome::ModeChanged(CaptureMode::Area))
-        );
-    }
-
-    #[test]
-    fn screen_mode_click_selects_whole_screen() {
-        let mut h = in_mode(CaptureMode::Screen);
-        assert_eq!(h.frame(click(30., 60.)), None);
-        let full = PxRect {
-            x: 0,
-            y: 0,
-            w: 200,
-            h: 200,
-        };
-        assert_eq!(h.state.selected(), Some(full));
-        assert_eq!(
-            h.frame(vec![key(Key::Enter)]),
-            Some(OverlayOutcome::Selected(full))
-        );
-    }
-
-    #[test]
-    fn screen_mode_selects_full_capture_even_when_window_is_short() {
-        let mut h = Harness::with_view(vec2(100., 99.), [200, 198]);
-        h.mode = CaptureMode::Screen;
-        h.frame(click(30., 60.));
-        assert_eq!(
-            h.state.selected(),
-            Some(PxRect {
-                x: 0,
-                y: 0,
-                w: 200,
-                h: 200
-            })
-        );
-    }
-
-    #[test]
-    fn all_screens_click_then_confirm() {
-        let mut h = in_mode(CaptureMode::AllScreens);
-        assert_eq!(h.frame(click(30., 60.)), None);
-        assert!(h.state.has_selection());
-        assert_eq!(
-            h.frame(vec![key(Key::Enter)]),
-            Some(OverlayOutcome::SelectedAll)
-        );
-    }
-
-    #[test]
-    fn all_screens_confirm_button() {
-        let mut h = in_mode(CaptureMode::AllScreens);
-        h.frame(click(30., 60.));
-        let c = toolbar(screen(), screen()).confirm.center();
-        assert_eq!(h.frame(click(c.x, c.y)), Some(OverlayOutcome::SelectedAll));
-    }
-
-    #[test]
-    fn clicking_the_mode_bar_does_not_start_a_selection() {
-        let mut h = Harness::new();
-        let c = mode_bar(screen())[0].1.center();
-        h.frame(vec![
-            moved(c.x, c.y),
-            button(c.x, c.y, PointerButton::Primary, true),
-        ]);
-        h.frame(vec![moved(90., 90.)]);
-        h.frame(vec![button(90., 90., PointerButton::Primary, false)]);
-        assert_eq!(h.state.selected(), None);
+    fn toolbar_stays_on_screen() {
+        let screen = Rect::from_min_size(pos2(0., 0.), vec2(1000., 1000.));
+        for sel in [
+            Rect::from_min_max(pos2(100., 900.), pos2(400., 999.)),
+            Rect::from_min_max(pos2(0., 10.), pos2(20., 40.)),
+            screen,
+        ] {
+            let t = toolbar(sel, screen);
+            assert!(screen.contains_rect(t.cancel) && screen.contains_rect(t.confirm));
+        }
     }
 
     #[test]
@@ -1432,165 +1232,6 @@ mod tests {
         assert_eq!(
             hint(CaptureMode::Screen, true),
             "Enter to copy  ·  Esc to cancel"
-        );
-    }
-
-    #[test]
-    fn window_one_row_short_still_maps_one_to_one() {
-        // 200x200 capture, window shows the top 200x198 px in 100x99 points.
-        let mut h = Harness::with_view(vec2(100., 99.), [200, 198]);
-        drag(&mut h, (10., 10.), (50., 40.));
-        assert_eq!(h.state.selected(), Some(SELECTED));
-    }
-
-    #[test]
-    fn dragging_past_the_bottom_edge_reaches_the_last_row() {
-        let mut h = Harness::with_view(vec2(100., 99.), [200, 198]);
-        drag(&mut h, (10., 90.), (50., 150.));
-        assert_eq!(
-            h.state.selected(),
-            Some(PxRect {
-                x: 20,
-                y: 180,
-                w: 80,
-                h: 20
-            })
-        );
-    }
-
-    #[test]
-    fn release_keeps_selection_open() {
-        let mut h = Harness::new();
-        select(&mut h);
-        assert_eq!(h.state.selected(), Some(SELECTED));
-    }
-
-    #[test]
-    fn confirm_button_copies_selection() {
-        let mut h = Harness::new();
-        select(&mut h);
-        let c = toolbar(selection_points(), screen()).confirm.center();
-        assert_eq!(
-            h.frame(click(c.x, c.y)),
-            Some(OverlayOutcome::Selected(SELECTED))
-        );
-    }
-
-    #[test]
-    fn enter_copies_selection() {
-        let mut h = Harness::new();
-        select(&mut h);
-        assert_eq!(
-            h.frame(vec![key(Key::Enter)]),
-            Some(OverlayOutcome::Selected(SELECTED))
-        );
-    }
-
-    #[test]
-    fn enter_without_selection_does_nothing() {
-        let mut h = Harness::new();
-        assert_eq!(h.frame(vec![key(Key::Enter)]), None);
-    }
-
-    #[test]
-    fn cancel_button_cancels() {
-        let mut h = Harness::new();
-        select(&mut h);
-        let c = toolbar(selection_points(), screen()).cancel.center();
-        assert_eq!(h.frame(click(c.x, c.y)), Some(OverlayOutcome::Cancelled));
-    }
-
-    #[test]
-    fn new_drag_replaces_selection() {
-        let mut h = Harness::new();
-        select(&mut h);
-        // Starts below the toolbar, which sits at y 48..80 here.
-        assert_eq!(
-            h.frame(vec![
-                moved(60., 82.),
-                button(60., 82., PointerButton::Primary, true)
-            ]),
-            None
-        );
-        assert_eq!(h.frame(vec![moved(80., 98.)]), None);
-        assert_eq!(
-            h.frame(vec![button(80., 98., PointerButton::Primary, false)]),
-            None
-        );
-        assert_eq!(
-            h.state.selected(),
-            Some(PxRect {
-                x: 120,
-                y: 164,
-                w: 40,
-                h: 32
-            })
-        );
-    }
-
-    #[test]
-    fn stray_click_keeps_previous_selection() {
-        let mut h = Harness::new();
-        select(&mut h);
-        assert_eq!(h.frame(click(80., 80.)), None);
-        assert_eq!(h.state.selected(), Some(SELECTED));
-    }
-
-    #[test]
-    fn toolbar_goes_below_selection_when_there_is_room() {
-        let sel = Rect::from_min_max(pos2(200., 10.), pos2(500., 40.));
-        let t = toolbar(sel, Rect::from_min_size(pos2(0., 0.), vec2(1000., 1000.)));
-        assert!(t.cancel.min.y > 40. && t.confirm.min.y > 40.);
-        assert!(t.cancel.max.x < t.confirm.min.x);
-        assert!((t.confirm.max.x - 500.).abs() < 0.01);
-    }
-
-    #[test]
-    fn toolbar_stays_on_screen_near_left_edge() {
-        let screen = Rect::from_min_size(pos2(0., 0.), vec2(1000., 1000.));
-        let t = toolbar(Rect::from_min_max(pos2(0., 10.), pos2(20., 40.)), screen);
-        assert!(screen.contains_rect(t.cancel) && screen.contains_rect(t.confirm));
-    }
-
-    #[test]
-    fn toolbar_stays_on_screen_at_bottom_edge() {
-        let screen = Rect::from_min_size(pos2(0., 0.), vec2(1000., 1000.));
-        let t = toolbar(
-            Rect::from_min_max(pos2(100., 900.), pos2(400., 999.)),
-            screen,
-        );
-        assert!(screen.contains_rect(t.cancel) && screen.contains_rect(t.confirm));
-    }
-
-    #[test]
-    fn click_without_selection_keeps_overlay_open() {
-        let mut h = Harness::new();
-        assert_eq!(h.frame(click(10., 10.)), None);
-        assert_eq!(h.state.selected(), None);
-    }
-
-    #[test]
-    fn escape_cancels() {
-        let mut h = Harness::new();
-        let esc = Event::Key {
-            key: Key::Escape,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: Modifiers::NONE,
-        };
-        assert_eq!(h.frame(vec![esc]), Some(OverlayOutcome::Cancelled));
-    }
-
-    #[test]
-    fn right_click_cancels() {
-        let mut h = Harness::new();
-        assert_eq!(
-            h.frame(vec![
-                moved(10., 10.),
-                button(10., 10., PointerButton::Secondary, true)
-            ]),
-            Some(OverlayOutcome::Cancelled)
         );
     }
 }

@@ -340,16 +340,6 @@ pub fn ui_font() -> Option<Vec<u8>> {
         .find_map(|name| std::fs::read(fonts.join(name)).ok())
 }
 
-/// Releases the mouse capture a window took when a button went down, so the
-/// window under the pointer receives mouse input again.
-pub fn release_mouse_capture() {
-    use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
-    // SAFETY: no arguments; failing only means nothing held the capture.
-    if let Err(e) = unsafe { ReleaseCapture() } {
-        log::warn!("releasing mouse capture: {e}");
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

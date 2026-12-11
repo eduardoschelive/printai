@@ -1,32 +1,20 @@
-//! "All screens": every monitor's capture in one image, laid out at the
-//! monitors' real physical positions.
+//! Cutting a rectangle out of the desktop: the monitors' captures laid out at
+//! their real physical positions. Parts of the rectangle no monitor covers
+//! stay transparent.
 
+pub use crate::desktop::DeskRect;
 use image::RgbaImage;
 
-/// Places each capture at its monitor's top-left `(x, y)` (physical pixels,
-/// may be negative) inside the bounding box of all monitors. Areas no monitor
-/// covers stay transparent. `None` when there are no captures.
-pub fn compose_all(parts: &[((i32, i32), &RgbaImage)]) -> Option<RgbaImage> {
-    let left = parts.iter().map(|((x, _), _)| *x).min()?;
-    let top = parts.iter().map(|((_, y), _)| *y).min()?;
-    let right = parts
-        .iter()
-        .map(|((x, _), i)| i64::from(*x) + i64::from(i.width()))
-        .max()?;
-    let bottom = parts
-        .iter()
-        .map(|((_, y), i)| i64::from(*y) + i64::from(i.height()))
-        .max()?;
-    let width = u32::try_from(right - i64::from(left)).ok()?;
-    let height = u32::try_from(bottom - i64::from(top)).ok()?;
-
-    let mut out = RgbaImage::new(width, height);
+/// Cuts `rect` (global physical pixels) out of the desktop made of `parts`:
+/// each monitor's capture at its top-left `(x, y)`.
+pub fn crop_desktop(parts: &[((i32, i32), &RgbaImage)], rect: DeskRect) -> RgbaImage {
+    let mut out = RgbaImage::new(rect.w, rect.h);
     for ((x, y), image) in parts {
-        let dx = i64::from(*x) - i64::from(left);
-        let dy = i64::from(*y) - i64::from(top);
+        let dx = i64::from(*x) - i64::from(rect.x);
+        let dy = i64::from(*y) - i64::from(rect.y);
         image::imageops::replace(&mut out, *image, dx, dy);
     }
-    Some(out)
+    out
 }
 
 #[cfg(test)]
@@ -38,28 +26,60 @@ mod tests {
         RgbaImage::from_pixel(w, h, Rgba([v, v, v, 255]))
     }
 
+    /// The user's setup scaled 1:10: 344x144 at (0,0), 192x108 at (-192,36).
+    fn parts<'a>(main: &'a RgbaImage, left: &'a RgbaImage) -> [((i32, i32), &'a RgbaImage); 2] {
+        [((0, 0), main), ((-192, 36), left)]
+    }
+
     #[test]
-    fn lays_out_monitors_at_their_positions() {
-        // The user's setup, scaled down 1:10: a 344x144 monitor at (0,0) and a
-        // 192x108 one to its left, 36 px lower.
-        let main = solid(344, 144, 1);
+    fn a_crop_inside_one_monitor_is_exact() {
+        let main = RgbaImage::from_fn(344, 144, |x, y| Rgba([x as u8, y as u8, 0, 255]));
         let left = solid(192, 108, 2);
-        let out = compose_all(&[((0, 0), &main), ((-192, 36), &left)]).unwrap();
+        let out = crop_desktop(
+            &parts(&main, &left),
+            DeskRect {
+                x: 10,
+                y: 20,
+                w: 5,
+                h: 4,
+            },
+        );
+        assert_eq!(out.dimensions(), (5, 4));
+        assert_eq!(out.get_pixel(0, 0).0, [10, 20, 0, 255]);
+        assert_eq!(out.get_pixel(4, 3).0, [14, 23, 0, 255]);
+    }
+
+    #[test]
+    fn a_crop_spanning_monitors_takes_each_part() {
+        let (main, left) = (solid(344, 144, 1), solid(192, 108, 2));
+        let out = crop_desktop(
+            &parts(&main, &left),
+            DeskRect {
+                x: -10,
+                y: 40,
+                w: 20,
+                h: 10,
+            },
+        );
+        assert_eq!(out.get_pixel(0, 0).0, [2, 2, 2, 255]); // from the left monitor
+        assert_eq!(out.get_pixel(19, 9).0, [1, 1, 1, 255]); // from the main one
+    }
+
+    #[test]
+    fn the_whole_desktop_leaves_gaps_transparent() {
+        let (main, left) = (solid(344, 144, 1), solid(192, 108, 2));
+        let out = crop_desktop(
+            &parts(&main, &left),
+            DeskRect {
+                x: -192,
+                y: 0,
+                w: 536,
+                h: 144,
+            },
+        );
         assert_eq!(out.dimensions(), (536, 144));
-        assert_eq!(out.get_pixel(192, 0).0, [1, 1, 1, 255]); // main's top-left
-        assert_eq!(out.get_pixel(0, 36).0, [2, 2, 2, 255]); // left's top-left
-        assert_eq!(out.get_pixel(191, 143).0, [2, 2, 2, 255]); // left's bottom-right
-        assert_eq!(out.get_pixel(0, 0).0, [0, 0, 0, 0]); // gap above left: transparent
-    }
-
-    #[test]
-    fn single_monitor_is_unchanged() {
-        let main = solid(4, 3, 9);
-        assert_eq!(compose_all(&[((100, 50), &main)]).unwrap(), main);
-    }
-
-    #[test]
-    fn no_monitors_is_none() {
-        assert_eq!(compose_all(&[]), None);
+        assert_eq!(out.get_pixel(192, 0).0, [1, 1, 1, 255]);
+        assert_eq!(out.get_pixel(0, 36).0, [2, 2, 2, 255]);
+        assert_eq!(out.get_pixel(0, 0).0, [0, 0, 0, 0]);
     }
 }

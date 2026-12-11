@@ -3,7 +3,8 @@
 //! uploads the capture and makes it visible, so PrintScreen responds at once.
 
 use crate::blur::blurred_thumbnail;
-use crate::overlay_ui::{CaptureMode, OverlayOutcome, OverlayView, SelectionState, overlay_ui};
+use crate::desktop::Desktop;
+use crate::overlay_ui::{OverlayOutcome, OverlayState, OverlayView, overlay_ui};
 use egui_glow::EguiGlow;
 use glutin::config::ConfigTemplateBuilder;
 use glutin::context::{
@@ -57,8 +58,7 @@ pub struct OverlayWindow {
     monitor_position: PhysicalPosition<i32>,
     monitor_size: PhysicalSize<u32>,
     capture: Option<Capture>,
-    state: SelectionState,
-    mode: CaptureMode,
+    state: OverlayState,
     visible: bool,
 }
 
@@ -185,8 +185,7 @@ impl OverlayWindow {
             monitor_position,
             monitor_size,
             capture: None,
-            state: SelectionState::default(),
-            mode: CaptureMode::default(),
+            state: OverlayState::default(),
             visible: false,
         })
     }
@@ -213,36 +212,27 @@ impl OverlayWindow {
 
     /// Shows `capture` frozen under the dimmed overlay. The first frame is
     /// painted before the window becomes visible, so stale content never shows.
-    pub fn show(&mut self, capture: &RgbaImage, focus: bool, mode: CaptureMode) {
+    /// `index` is this overlay's monitor in `desk`; `now` the shared clock.
+    pub fn show(
+        &mut self,
+        capture: &RgbaImage,
+        focus: bool,
+        desk: &mut Desktop,
+        index: usize,
+        now: f64,
+    ) {
         self.set_capture(capture);
-        self.mode = mode;
-        self.state = SelectionState::default();
-        self.redraw();
-        self.window.set_visible(true);
+        self.state = OverlayState::default();
         self.visible = true;
+        self.redraw(desk, index, now);
+        self.window.set_visible(true);
         if focus {
             self.window.focus_window();
         }
     }
 
-    /// Drops the selection (it moved to another monitor).
-    pub fn drop_selection(&mut self) {
-        self.state.clear_selection();
-        self.window.request_redraw();
-    }
-
-    /// Takes over a selection being moved from another monitor and focuses
-    /// this window so Enter/Esc reach it.
-    pub fn adopt_move(&mut self, size_px: [u32; 2], grab_px: [f32; 2]) {
-        self.state.adopt_move(size_px, grab_px);
-        self.window.focus_window();
-        self.window.request_redraw();
-    }
-
-    /// Switches the capture mode, dropping any selection in progress.
-    pub fn set_mode(&mut self, mode: CaptureMode) {
-        self.mode = mode;
-        self.state.clear_selection();
+    /// Asks for a frame, e.g. because the shared selection changed.
+    pub fn request_redraw(&self) {
         if self.visible {
             self.window.request_redraw();
         }
@@ -283,17 +273,27 @@ impl OverlayWindow {
         }
     }
 
-    /// Hides the window and frees the capture texture.
+    /// Hides the window and frees the capture textures.
     pub fn hide(&mut self) {
         self.window.set_visible(false);
         self.visible = false;
         self.capture = None;
-        self.state = SelectionState::default();
-        // One more (invisible) frame so egui hands the texture free to the GPU.
-        self.redraw();
+        self.state = OverlayState::default();
+        // One more frame, never presented, so egui hands the textures' memory
+        // back to the GPU.
+        if self.gl_context.make_current(&self.gl_surface).is_ok() {
+            self.egui.run(&self.window, |_| {});
+            self.egui.paint(&self.window);
+        }
     }
 
-    pub fn on_window_event(&mut self, event: &WindowEvent) -> Option<OverlayOutcome> {
+    pub fn on_window_event(
+        &mut self,
+        event: &WindowEvent,
+        desk: &mut Desktop,
+        index: usize,
+        now: f64,
+    ) -> Option<OverlayOutcome> {
         match event {
             WindowEvent::Resized(size) => {
                 if let (Some(w), Some(h)) =
@@ -315,7 +315,7 @@ impl OverlayWindow {
                 }
                 None
             }
-            WindowEvent::RedrawRequested if self.visible => self.redraw(),
+            WindowEvent::RedrawRequested if self.visible => self.redraw(desk, index, now),
             _ => {
                 if self.visible && self.egui.on_window_event(&self.window, event).repaint {
                     self.window.request_redraw();
@@ -325,7 +325,7 @@ impl OverlayWindow {
         }
     }
 
-    fn redraw(&mut self) -> Option<OverlayOutcome> {
+    fn redraw(&mut self, desk: &mut Desktop, index: usize, now: f64) -> Option<OverlayOutcome> {
         if let Err(e) = self.gl_context.make_current(&self.gl_surface) {
             log::error!("activating OpenGL context: {e}");
             return None;
@@ -334,7 +334,10 @@ impl OverlayWindow {
         let state = &mut self.state;
         let capture = &self.capture;
         let window = self.window.inner_size();
-        let mode = self.mode;
+        let origin = egui::pos2(
+            self.monitor_position.x as f32,
+            self.monitor_position.y as f32,
+        );
         self.egui.run(&self.window, |ui| {
             if let Some(c) = capture {
                 let view = OverlayView {
@@ -342,23 +345,19 @@ impl OverlayWindow {
                     blurred: &c.blurred,
                     image_size: c.size,
                     view_px: [c.size[0].min(window.width), c.size[1].min(window.height)],
-                    mode,
+                    monitor: index,
+                    origin,
                 };
-                outcome = overlay_ui(ui, state, &view);
+                outcome = overlay_ui(ui, state, desk, &view, now);
             }
         });
         self.egui.paint(&self.window);
-        // A hidden window's frame is only for freeing textures. Presenting it
-        // would flash an empty (black) frame while Windows is still taking
-        // the window off screen.
-        if self.visible
-            && let Err(e) = self.gl_surface.swap_buffers(&self.gl_context)
-        {
+        if let Err(e) = self.gl_surface.swap_buffers(&self.gl_context) {
             log::error!("swapping buffers: {e}");
         }
-        if self.visible && self.state.close_finished() {
+        if self.state.close_finished() {
             self.hide();
-        } else if self.visible && self.egui.egui_ctx.has_requested_repaint() {
+        } else if self.egui.egui_ctx.has_requested_repaint() {
             // An animation is running: keep drawing until it settles.
             self.window.request_redraw();
         }
