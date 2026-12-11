@@ -12,11 +12,14 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+arboard = "3.7.0"
 chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
 dirs = "7.0.0"
 image = { version = "0.25", default-features = false, features = ["png"] }
 log = "0.4.35"
 screenxoter_editor = { path = "crates/editor" }
+tray-icon = "0.28.0"
+xcap = "0.10.0"
 
 [profile.release]
 lto = "thin"
