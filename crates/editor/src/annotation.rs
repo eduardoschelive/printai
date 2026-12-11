@@ -23,6 +23,8 @@ pub const WIDTHS: [f32; 3] = [3.0, 6.0, 10.0];
 const MIN_SIZE: f32 = 2.0;
 /// Pen points closer than this to the previous one are dropped.
 const PEN_STEP: f32 = 1.5;
+/// How far outside a stroke (in pixels) a click still grabs the shape.
+const HIT_SLOP: f32 = 6.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Tool {
@@ -89,6 +91,50 @@ impl Annotation {
         }
     }
 
+    /// Near this shape's stroke (or inside its box, for text).
+    fn hit(&self, p: Pos2) -> bool {
+        let reach = self.style.width / 2.0 + HIT_SLOP;
+        match &self.shape {
+            Shape::Rect(a, b) => {
+                let r = egui::Rect::from_two_pos(*a, *b);
+                let corners = [
+                    r.left_top(),
+                    r.right_top(),
+                    r.right_bottom(),
+                    r.left_bottom(),
+                ];
+                (0..4).any(|i| segment_distance(p, corners[i], corners[(i + 1) % 4]) <= reach)
+            }
+            Shape::Ellipse(a, b) => {
+                let r = egui::Rect::from_two_pos(*a, *b);
+                let (rx, ry) = (r.width() / 2.0, r.height() / 2.0);
+                if rx < 1.0 || ry < 1.0 {
+                    return segment_distance(p, *a, *b) <= reach;
+                }
+                let d = p - r.center();
+                let norm = ((d.x / rx).powi(2) + (d.y / ry).powi(2)).sqrt();
+                (norm - 1.0).abs() * rx.min(ry) <= reach
+            }
+            Shape::Line(a, b) | Shape::Arrow(a, b) => segment_distance(p, *a, *b) <= reach,
+            Shape::Pen(points) => points
+                .windows(2)
+                .any(|w| segment_distance(p, w[0], w[1]) <= reach),
+            Shape::Text { .. } => self.bounds().expand(4.0).contains(p),
+        }
+    }
+
+    /// The box around the shape, in desktop pixels.
+    fn bounds(&self) -> egui::Rect {
+        let half = self.style.width / 2.0;
+        match &self.shape {
+            Shape::Rect(a, b) | Shape::Ellipse(a, b) | Shape::Line(a, b) | Shape::Arrow(a, b) => {
+                egui::Rect::from_two_pos(*a, *b).expand(half)
+            }
+            Shape::Pen(points) => egui::Rect::from_points(points).expand(half),
+            Shape::Text { pos, text, size } => crate::render::text_bounds(*pos, text, *size),
+        }
+    }
+
     /// Big enough to be intentional.
     fn is_meaningful(&self) -> bool {
         match &self.shape {
@@ -105,7 +151,9 @@ impl Annotation {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Annotations {
     done: Vec<Annotation>,
-    undone: Vec<Annotation>,
+    /// Earlier and later states of `done`, for undo and redo.
+    undo_stack: Vec<Vec<Annotation>>,
+    redo_stack: Vec<Vec<Annotation>>,
     drawing: Option<Annotation>,
 }
 
@@ -187,9 +235,15 @@ impl Annotations {
         if let Some(drawing) = self.drawing.take()
             && drawing.is_meaningful()
         {
+            self.checkpoint();
             self.done.push(drawing);
-            self.undone.clear();
         }
+    }
+
+    /// Remembers the current state for undo; a new change drops redo.
+    fn checkpoint(&mut self) {
+        self.undo_stack.push(self.done.clone());
+        self.redo_stack.clear();
     }
 
     /// A shape is being dragged out (typing text doesn't count).
@@ -198,18 +252,19 @@ impl Annotations {
     }
 
     pub fn can_undo(&self) -> bool {
-        !self.done.is_empty()
+        !self.undo_stack.is_empty()
     }
 
     pub fn can_redo(&self) -> bool {
-        !self.undone.is_empty()
+        !self.redo_stack.is_empty()
     }
 
     pub fn undo(&mut self) -> bool {
         self.drawing = None;
-        match self.done.pop() {
-            Some(a) => {
-                self.undone.push(a);
+        match self.undo_stack.pop() {
+            Some(previous) => {
+                self.redo_stack
+                    .push(std::mem::replace(&mut self.done, previous));
                 true
             }
             None => false,
@@ -217,13 +272,38 @@ impl Annotations {
     }
 
     pub fn redo(&mut self) -> bool {
-        match self.undone.pop() {
-            Some(a) => {
-                self.done.push(a);
+        match self.redo_stack.pop() {
+            Some(next) => {
+                self.undo_stack
+                    .push(std::mem::replace(&mut self.done, next));
                 true
             }
             None => false,
         }
+    }
+
+    /// The topmost finished shape under `p`: near its stroke (rectangles,
+    /// ellipses, lines, arrows, pen) or inside its box (text).
+    pub fn hit(&self, p: Pos2) -> Option<usize> {
+        self.done.iter().rposition(|a| a.hit(p))
+    }
+
+    /// Starts moving shape `index`; the move is one undo step.
+    pub fn begin_move(&mut self, index: usize) {
+        if index < self.done.len() {
+            self.checkpoint();
+        }
+    }
+
+    pub fn move_by(&mut self, index: usize, d: Vec2) {
+        if let Some(a) = self.done.get_mut(index) {
+            a.translate(d);
+        }
+    }
+
+    /// The bounds of shape `index` (for highlighting it), in desktop pixels.
+    pub fn bounds(&self, index: usize) -> Option<egui::Rect> {
+        self.done.get(index).map(Annotation::bounds)
     }
 
     pub fn clear(&mut self) {
@@ -234,11 +314,12 @@ impl Annotations {
         self.done.is_empty() && self.drawing.is_none()
     }
 
-    /// Moves every shape (the selection was moved).
+    /// Moves every shape (the selection was moved), history included.
     pub fn translate(&mut self, d: Vec2) {
         self.done
             .iter_mut()
-            .chain(self.undone.iter_mut())
+            .chain(self.undo_stack.iter_mut().flatten())
+            .chain(self.redo_stack.iter_mut().flatten())
             .chain(self.drawing.iter_mut())
             .for_each(|a| a.translate(d));
     }
@@ -269,26 +350,56 @@ fn snap_45(a: Pos2, p: Pos2) -> Pos2 {
     a + Vec2::new(angle.cos(), angle.sin()) * d.length()
 }
 
-/// A rounder version of a pen stroke (two passes of Chaikin's corner
-/// cutting), keeping its first and last points.
+/// The distance from `p` to the segment `a`-`b`.
+fn segment_distance(p: Pos2, a: Pos2, b: Pos2) -> f32 {
+    let ab = b - a;
+    let t = if ab.length_sq() > 0.0 {
+        ((p - a).dot(ab) / ab.length_sq()).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    p.distance(a + ab * t)
+}
+
+/// A smooth version of a pen stroke, keeping its first and last points:
+/// two moving-average passes take out hand shake, then three passes of
+/// Chaikin's corner cutting round off what's left.
 pub fn smooth_points(points: &[Pos2]) -> Vec<Pos2> {
+    if points.len() < 3 {
+        return points.to_vec();
+    }
     let mut out = points.to_vec();
     for _ in 0..2 {
-        if out.len() < 3 {
-            break;
-        }
+        out = moving_average(&out, 2);
+    }
+    for _ in 0..3 {
         let mut next = Vec::with_capacity(out.len() * 2);
         next.push(out[0]);
         for pair in out.windows(2) {
             next.push(pair[0].lerp(pair[1], 0.25));
             next.push(pair[0].lerp(pair[1], 0.75));
         }
-        if let Some(last) = out.last() {
-            next.push(*last);
-        }
+        next.push(out[out.len() - 1]);
         out = next;
     }
     out
+}
+
+/// Each inner point averaged with up to `radius` neighbours on each side;
+/// the ends stay put.
+fn moving_average(points: &[Pos2], radius: usize) -> Vec<Pos2> {
+    let last = points.len() - 1;
+    (0..points.len())
+        .map(|i| {
+            if i == 0 || i == last {
+                return points[i];
+            }
+            let r = radius.min(i).min(last - i);
+            let window = &points[i - r..=i + r];
+            let sum = window.iter().fold(Vec2::ZERO, |acc, p| acc + p.to_vec2());
+            (sum / window.len() as f32).to_pos2()
+        })
+        .collect()
 }
 
 /// Font size (pixels) for text, following the width choice: small, medium,
@@ -559,6 +670,85 @@ mod tests {
     #[test]
     fn text_size_follows_the_width_choice() {
         assert_eq!(WIDTHS.map(text_size), [20.0, 30.0, 44.0]);
+    }
+
+    #[test]
+    fn pen_jitter_is_smoothed_out() {
+        // A straight stroke drawn with a shaky hand: ±2 px zigzag.
+        let shaky: Vec<_> = (0..40)
+            .map(|i| pos2(i as f32 * 4.0, if i % 2 == 0 { 2.0 } else { -2.0 }))
+            .collect();
+        let smooth = smooth_points(&shaky);
+        assert_eq!(smooth.first(), shaky.first());
+        assert_eq!(smooth.last(), shaky.last());
+        let middle = &smooth[smooth.len() / 10..smooth.len() * 9 / 10];
+        let worst = middle.iter().map(|p| p.y.abs()).fold(0.0, f32::max);
+        assert!(worst < 0.5, "still {worst} px of wobble");
+    }
+
+    fn arrow_at_y(y: f32) -> Annotations {
+        let mut a = Annotations::default();
+        draw(&mut a, Tool::Arrow, &[(0., y), (100., y)]);
+        a
+    }
+
+    #[test]
+    fn hits_find_the_shape_under_the_pointer() {
+        let mut a = Annotations::default();
+        draw(&mut a, Tool::Arrow, &[(0., 0.), (100., 0.)]);
+        draw(&mut a, Tool::Rect, &[(200., 0.), (300., 100.)]);
+        draw(&mut a, Tool::Ellipse, &[(400., 0.), (500., 100.)]);
+        draw(&mut a, Tool::Pen, &[(600., 0.), (650., 50.), (700., 0.)]);
+        assert_eq!(a.hit(pos2(50., 4.)), Some(0));
+        assert_eq!(a.hit(pos2(50., 30.)), None);
+        assert_eq!(a.hit(pos2(200., 50.)), Some(1)); // on the rectangle's edge
+        assert_eq!(a.hit(pos2(250., 50.)), None); // inside it: not the stroke
+        assert_eq!(a.hit(pos2(450., 1.)), Some(2)); // top of the ellipse
+        assert_eq!(a.hit(pos2(450., 50.)), None);
+        assert_eq!(a.hit(pos2(625., 25.)), Some(3));
+    }
+
+    #[test]
+    fn hits_prefer_the_shape_on_top() {
+        let mut a = arrow_at_y(0.);
+        draw(&mut a, Tool::Line, &[(0., 0.), (100., 0.)]);
+        assert_eq!(a.hit(pos2(50., 0.)), Some(1));
+    }
+
+    #[test]
+    fn text_is_hit_anywhere_in_its_box() {
+        let mut a = Annotations::default();
+        a.begin_text(pos2(10., 10.), style());
+        a.editing_text_mut().unwrap().push_str("Hello");
+        a.finish();
+        assert_eq!(a.hit(pos2(30., 25.)), Some(0));
+        assert_eq!(a.hit(pos2(400., 25.)), None);
+    }
+
+    #[test]
+    fn a_moved_shape_can_be_moved_back_with_undo() {
+        let mut a = arrow_at_y(0.);
+        a.begin_move(0);
+        a.move_by(0, vec2(10., 20.));
+        a.move_by(0, vec2(5., 0.));
+        assert_eq!(
+            a.iter().next().unwrap().shape,
+            Shape::Arrow(pos2(15., 20.), pos2(115., 20.))
+        );
+        assert!(a.undo());
+        assert_eq!(
+            a.iter().next().unwrap().shape,
+            Shape::Arrow(pos2(0., 0.), pos2(100., 0.))
+        );
+        assert!(a.redo());
+        assert_eq!(
+            a.iter().next().unwrap().shape,
+            Shape::Arrow(pos2(15., 20.), pos2(115., 20.))
+        );
+        // Undo once more removes the arrow itself.
+        assert!(a.undo());
+        assert!(a.undo());
+        assert!(a.is_empty());
     }
 
     #[test]

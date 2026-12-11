@@ -722,6 +722,23 @@ fn paint(
         }
     }
 
+    // The drawing the move tool would grab: a dashed purple outline.
+    if let Some(bounds) = desk
+        .shape_under_pointer()
+        .and_then(|i| desk.annotations().bounds(i))
+    {
+        let r = map.rect_to_local(bounds).expand(5.0);
+        let outline = [
+            r.left_top(),
+            r.right_top(),
+            r.right_bottom(),
+            r.left_bottom(),
+            r.left_top(),
+        ];
+        let stroke = Stroke::new(1.5, ACCENT_LIGHT.gamma_multiply(fade));
+        painter.extend(Shape::dashed_line(&outline, stroke, 5.0, 4.0));
+    }
+
     if mode == CaptureMode::Area
         && desk.label_monitor() == Some(view.monitor)
         && !desk.annotations().is_drawing()
@@ -760,6 +777,8 @@ fn paint(
     ctx.set_cursor_icon(
         if hovered_button.is_some() || hovered_mode.is_some() || over_popover {
             CursorIcon::PointingHand
+        } else if desk.shape_under_pointer().is_some() {
+            CursorIcon::Move
         } else if drawing_tool {
             CursorIcon::Crosshair
         } else if desk.is_moving()
@@ -1976,6 +1995,23 @@ mod tests {
             h.frame(vec![key(Key::Escape)]),
             Some(OverlayOutcome::Cancelled)
         );
+    }
+
+    #[test]
+    fn the_move_tool_drags_a_drawing() {
+        let mut h = Harness::new();
+        select(&mut h);
+        h.frame(vec![key(Key::A)]);
+        drag(&mut h, (20., 65.), (40., 65.));
+        h.frame(vec![key(Key::V)]);
+        h.frame(vec![moved(30., 65.)]);
+        assert_eq!(h.desk.shape_under_pointer(), Some(0));
+        drag(&mut h, (30., 65.), (30., 75.));
+        assert_eq!(
+            last_shape(&h),
+            Drawn::Arrow(pos2(40., 150.), pos2(80., 150.))
+        );
+        assert_eq!(h.desk.confirm(), Some(SELECTED));
     }
 
     #[test]

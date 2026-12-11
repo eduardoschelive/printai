@@ -162,7 +162,7 @@ pub fn popover_layout(kind: Popover, bar: &EditBar, screen: Rect) -> PopoverLayo
 /// The hover label for a button, with its shortcut.
 pub fn tooltip(button: BarButton) -> &'static str {
     match button {
-        BarButton::Tool(Tool::Move) => "Move  V",
+        BarButton::Tool(Tool::Move) => "Move  V  (drawings or the selection)",
         BarButton::Tool(Tool::Rect) => "Rectangle  R  (Shift: square)",
         BarButton::Tool(Tool::Ellipse) => "Ellipse  E  (Shift: circle)",
         BarButton::Tool(Tool::Line) => "Line  L  (Shift: straight)",

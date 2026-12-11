@@ -14,7 +14,7 @@ After selecting, an editing bar appears next to the selection:
 
 | Button | Shortcut | What it does |
 |---|---|---|
-| Move | **V** | Drag the selection (drawings come along) |
+| Move | **V** | Drag a drawing to move it, or drag elsewhere to move the selection (drawings come along) |
 | Rectangle, Ellipse, Line, Arrow, Pen | **R**, **E**, **L**, **A**, **P** | Draw over the selection; hold **Shift** for squares, circles and straight (45°) lines and arrows |
 | Text | **T** | Click and type (Enter for a new line, Esc or click elsewhere to finish); size follows the width |
 | Color, Width | | Pick the color and stroke width for new drawings |

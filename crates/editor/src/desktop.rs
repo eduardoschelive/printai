@@ -58,6 +58,9 @@ pub struct Desktop {
     annotations: Annotations,
     /// Shift is held: squares, circles, 45° lines.
     constrain: bool,
+    /// A drawing being dragged with the move tool: its index and where the
+    /// pointer was last.
+    moving_shape: Option<(usize, Pos2)>,
     /// The monitor showing the mode bar and hint: where PrintScreen was
     /// pressed (the cursor's monitor), else the first one.
     controls: usize,
@@ -91,6 +94,7 @@ impl Desktop {
             style: Style::default(),
             annotations: Annotations::default(),
             constrain: false,
+            moving_shape: None,
             lit,
             revision: 0,
         }
@@ -233,7 +237,18 @@ impl Desktop {
 
     /// Dragging, moving, or drawing.
     pub fn is_busy(&self) -> bool {
-        self.is_dragging() || self.annotations.is_drawing()
+        self.is_dragging() || self.annotations.is_drawing() || self.moving_shape.is_some()
+    }
+
+    /// The drawing the move tool would grab (or is dragging).
+    pub fn shape_under_pointer(&self) -> Option<usize> {
+        if let Some((index, _)) = self.moving_shape {
+            return Some(index);
+        }
+        if self.tool != Tool::Move || self.is_dragging() {
+            return None;
+        }
+        self.annotations.hit(self.pointer?.1)
     }
 
     /// `p` kept inside the selection (drawings never leave it).
@@ -283,6 +298,10 @@ impl Desktop {
         if let Some((start, _)) = self.drag {
             self.drag = Some((start, self.clamp_point(p)));
         }
+        if let Some((index, last)) = self.moving_shape {
+            self.annotations.move_by(index, p - last);
+            self.moving_shape = Some((index, p));
+        }
         if let (Some(grab), Some(sel)) = (self.moving, self.selected) {
             let moved = self.clamp_rect(Rect::from_min_size(p - grab, sel.size()));
             self.annotations.translate(moved.min - sel.min);
@@ -297,6 +316,15 @@ impl Desktop {
 
     /// Primary button down at `p` (not on a toolbar or mode button).
     pub fn press(&mut self, p: Pos2) {
+        if self.tool == Tool::Move
+            && self.selected.is_some()
+            && let Some(index) = self.annotations.hit(p)
+        {
+            self.annotations.begin_move(index);
+            self.moving_shape = Some((index, p));
+            self.changed();
+            return;
+        }
         if self.tool != Tool::Move && self.selected.is_some() {
             let p = self.clamp_to_selection(p);
             self.annotations.begin(self.tool, p, self.style);
@@ -325,6 +353,11 @@ impl Desktop {
 
     /// Primary button up at `p`.
     pub fn release(&mut self, p: Pos2) {
+        if let Some((index, last)) = self.moving_shape.take() {
+            self.annotations.move_by(index, p - last);
+            self.changed();
+            return;
+        }
         if self.annotations.is_drawing() {
             let p = self.clamp_to_selection(p);
             self.annotations.extend_constrained(p, self.constrain);
@@ -354,6 +387,7 @@ impl Desktop {
             Some(p) => self.release(p),
             None => {
                 self.moving = None;
+                self.moving_shape = None;
                 self.annotations.finish();
                 self.changed();
             }
@@ -868,6 +902,53 @@ mod tests {
         d.set_tool(Tool::Arrow);
         assert!(!d.is_editing_text());
         assert_eq!(d.annotations().iter().count(), 1);
+    }
+
+    fn arrow_then_move_tool(d: &mut Desktop) {
+        selected_area(d);
+        d.set_tool(Tool::Arrow);
+        drag(d, (150., 150.), (300., 150.));
+        d.set_tool(Tool::Move);
+    }
+
+    #[test]
+    fn the_move_tool_drags_a_shape_instead_of_the_selection() {
+        let mut d = desk(CaptureMode::Area);
+        arrow_then_move_tool(&mut d);
+        d.pointer_moved(0, Some(pos2(200., 152.)));
+        assert_eq!(d.shape_under_pointer(), Some(0));
+        drag(&mut d, (200., 152.), (250., 202.));
+        let shape = &d.annotations().iter().next().unwrap().shape;
+        assert_eq!(*shape, Shape::Arrow(pos2(200., 200.), pos2(350., 200.)));
+        assert_eq!(
+            d.confirm(),
+            Some(DeskRect {
+                x: 100,
+                y: 100,
+                w: 400,
+                h: 300
+            })
+        );
+    }
+
+    #[test]
+    fn undo_puts_a_moved_shape_back() {
+        let mut d = desk(CaptureMode::Area);
+        arrow_then_move_tool(&mut d);
+        drag(&mut d, (200., 152.), (250., 202.));
+        d.undo();
+        let shape = &d.annotations().iter().next().unwrap().shape;
+        assert_eq!(*shape, Shape::Arrow(pos2(150., 150.), pos2(300., 150.)));
+    }
+
+    #[test]
+    fn away_from_shapes_the_move_tool_still_moves_the_selection() {
+        let mut d = desk(CaptureMode::Area);
+        arrow_then_move_tool(&mut d);
+        d.pointer_moved(0, Some(pos2(200., 300.)));
+        assert_eq!(d.shape_under_pointer(), None);
+        drag(&mut d, (200., 300.), (210., 300.));
+        assert_eq!(d.confirm().map(|r| r.x), Some(110));
     }
 
     #[test]

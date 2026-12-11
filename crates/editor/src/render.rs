@@ -121,6 +121,33 @@ fn draw(pixmap: &mut PixmapMut, annotation: &Annotation, (ox, oy): (f32, f32)) {
     }
 }
 
+/// The box text occupies when drawn from `pos` (its first line's top-left)
+/// at `size` px, in the same pixels as `pos`.
+pub fn text_bounds(pos: Pos2, text: &str, size: f32) -> egui::Rect {
+    let Ok(font) = FontRef::try_from_slice(TEXT_FONT) else {
+        return egui::Rect::from_min_size(pos, egui::vec2(size, size));
+    };
+    let scaled = font.as_scaled(
+        font.pt_to_px_scale(size)
+            .unwrap_or(ab_glyph::PxScale::from(size)),
+    );
+    let row_height = scaled.ascent() - scaled.descent() + scaled.line_gap();
+    let lines: Vec<&str> = text.split('\n').collect();
+    let width = lines
+        .iter()
+        .map(|line| {
+            let mut previous = None;
+            line.chars().fold(0.0, |x, ch| {
+                let id = scaled.glyph_id(ch);
+                let kern = previous.map_or(0.0, |prev| scaled.kern(prev, id));
+                previous = Some(id);
+                x + kern + scaled.h_advance(id)
+            })
+        })
+        .fold(0.0_f32, f32::max);
+    egui::Rect::from_min_size(pos, egui::vec2(width, row_height * lines.len() as f32))
+}
+
 /// Draws `text` with the annotation font: `size` is the em size in pixels
 /// and `(x, y)` the first line's top-left, like egui lays it out (lines are
 /// ascent − descent + line gap apart). Blends into the premultiplied pixels.
