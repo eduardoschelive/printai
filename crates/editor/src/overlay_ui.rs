@@ -241,6 +241,16 @@ impl OverlayState {
     pub fn close_finished(&self) -> bool {
         self.closing.is_some_and(|c| c.finished)
     }
+
+    /// The window saw the primary button go up (or lost focus) on its own,
+    /// outside egui, which drops a release once it has lost the pointer
+    /// position. Ends a drag or move that started on this window.
+    pub fn primary_released(&mut self, desk: &mut Desktop) {
+        if self.dragging_here {
+            self.dragging_here = false;
+            desk.release_at_pointer();
+        }
+    }
 }
 
 /// Local window points ↔ global desktop pixels for one monitor.
@@ -1166,6 +1176,38 @@ mod tests {
         let c = mode_bar(screen())[0].1.center();
         drag(&mut h, (c.x, c.y), (90., 90.));
         assert_eq!(h.desk.confirm(), None);
+    }
+
+    #[test]
+    fn a_release_reported_outside_egui_ends_the_drag() {
+        // egui drops a button release when it has lost the pointer position
+        // (the pointer left the window mid-drag); the window reports it to us
+        // directly instead.
+        let mut h = Harness::new();
+        h.frame(vec![
+            moved(10., 60.),
+            button(10., 60., PointerButton::Primary, true),
+        ]);
+        h.frame(vec![moved(50., 90.)]);
+        assert!(h.desk.is_dragging());
+        h.state.primary_released(&mut h.desk);
+        assert!(!h.desk.is_dragging());
+        assert_eq!(h.desk.confirm(), Some(SELECTED));
+        // A late release from egui changes nothing.
+        h.frame(vec![button(70., 95., PointerButton::Primary, false)]);
+        assert_eq!(h.desk.confirm(), Some(SELECTED));
+    }
+
+    #[test]
+    fn a_release_on_another_window_does_not_touch_this_drag() {
+        let mut h = Harness::new();
+        h.frame(vec![
+            moved(10., 60.),
+            button(10., 60., PointerButton::Primary, true),
+        ]);
+        let mut other = OverlayState::default();
+        other.primary_released(&mut h.desk);
+        assert!(h.desk.is_dragging());
     }
 
     #[test]

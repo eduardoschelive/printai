@@ -201,6 +201,22 @@ impl Desktop {
         self.changed();
     }
 
+    /// Primary button up where the pointer last was (for releases that
+    /// arrive without a position).
+    pub fn release_at_pointer(&mut self) {
+        let at = self
+            .drag
+            .map(|(_, now)| now)
+            .or(self.pointer.map(|(_, p)| p));
+        match at {
+            Some(p) => self.release(p),
+            None => {
+                self.moving = None;
+                self.changed();
+            }
+        }
+    }
+
     /// The selection to copy, in whole pixels.
     pub fn confirm(&self) -> Option<DeskRect> {
         self.selected.map(DeskRect::covering)

@@ -21,7 +21,7 @@ use std::num::NonZeroU32;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
-use winit::event::WindowEvent;
+use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
 use winit::monitor::MonitorHandle;
 use winit::window::{Window, WindowId, WindowLevel};
@@ -316,6 +316,22 @@ impl OverlayWindow {
                 None
             }
             WindowEvent::RedrawRequested if self.visible => self.redraw(desk, index, now),
+            // egui drops a button release it can't place (the pointer left the
+            // window mid-drag), and a drag never gets one if focus is lost: end
+            // drags from the raw window events too.
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Left,
+                ..
+            }
+            | WindowEvent::Focused(false) => {
+                self.state.primary_released(desk);
+                if self.visible {
+                    let _ = self.egui.on_window_event(&self.window, event);
+                    self.window.request_redraw();
+                }
+                None
+            }
             _ => {
                 if self.visible && self.egui.on_window_event(&self.window, event).repaint {
                     self.window.request_redraw();
