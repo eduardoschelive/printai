@@ -1,0 +1,15 @@
+[workspace]
+members = [".", "crates/editor"]
+
+[package]
+name = "screenxoter"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+screenxoter_editor = { path = "crates/editor" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
