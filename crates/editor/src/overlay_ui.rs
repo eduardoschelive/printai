@@ -1170,12 +1170,12 @@ fn paint_annotation(painter: &Painter, map: Mapping, annotation: &Annotation) {
             let end = arrow_shaft_end(*a, *b, annotation.style.width);
             painter.line_segment([local(*a), local(end)], stroke);
             dot(local(*a));
-            if let Some([tip, left, notch, right]) = arrow_head(*a, *b, annotation.style.width) {
-                // The swept-back head isn't convex: draw it as two triangles.
-                let [tip, left, notch, right] = [tip, left, notch, right].map(local);
-                for wing in [[tip, left, notch], [tip, notch, right]] {
-                    painter.add(Shape::convex_polygon(wing.to_vec(), color, Stroke::NONE));
-                }
+            if let Some(head) = arrow_head(*a, *b, annotation.style.width) {
+                painter.add(Shape::convex_polygon(
+                    head.map(local).to_vec(),
+                    color,
+                    Stroke::NONE,
+                ));
             }
         }
         Drawn::Pen(points) => {

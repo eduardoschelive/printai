@@ -233,11 +233,12 @@ mod tests {
         let mut img = white(100, 100);
         let arrow = red(Shape::Arrow(pos2(10., 50.), pos2(90., 50.)));
         render_annotations(&mut img, (0, 0), [&arrow]);
-        // Width 4: the head is 20 px long (tip x 90), 7.2 px each side at its
-        // base, and the shaft stops at its notch (x ~74). At x 82..83 the head
-        // spans y ~47.1..52.9, so pixel (82, 51) is fully inside the head and
-        // past the shaft.
+        // Width 4: the head is 20 px long (tip x 90, base x 70) and 7.2 px each
+        // side at its base; the shaft stops 12 px before the tip. At x 82..83
+        // the head spans y ~47.1..52.9, so pixel (82, 51) is fully inside the
+        // head and past the shaft's 4 px stroke (y 48..52).
         assert_eq!(img.get_pixel(82, 51).0, RED);
+        assert_eq!(img.get_pixel(72, 54).0, RED);
         assert_eq!(img.get_pixel(40, 50).0, RED);
     }
 
