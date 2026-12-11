@@ -4,6 +4,7 @@
 //! the part that falls on its monitor.
 
 use crate::anim::Tween;
+use crate::annotation::{Annotations, Style, Tool};
 pub use crate::overlay_ui::CaptureMode;
 use egui::{Pos2, Rect, Vec2, pos2};
 
@@ -51,6 +52,10 @@ pub struct Desktop {
     moving: Option<Vec2>,
     selected: Option<Rect>,
     highlight: Option<Tween<Rect>>,
+    /// The active drawing tool, the style of new drawings, and the drawings.
+    tool: Tool,
+    style: Style,
+    annotations: Annotations,
     /// The monitor showing the mode bar and hint: where PrintScreen was
     /// pressed (the cursor's monitor), else the first one.
     controls: usize,
@@ -80,6 +85,9 @@ impl Desktop {
             selected: None,
             highlight: None,
             controls: hovered.unwrap_or(0),
+            tool: Tool::default(),
+            style: Style::default(),
+            annotations: Annotations::default(),
             lit,
             revision: 0,
         }
@@ -132,7 +140,63 @@ impl Desktop {
         self.drag = None;
         self.moving = None;
         self.selected = None;
+        self.annotations.clear();
         self.changed();
+    }
+
+    pub fn tool(&self) -> Tool {
+        self.tool
+    }
+
+    pub fn set_tool(&mut self, tool: Tool) {
+        self.tool = tool;
+        self.changed();
+    }
+
+    pub fn style(&self) -> Style {
+        self.style
+    }
+
+    pub fn set_color(&mut self, color: egui::Color32) {
+        self.style.color = color;
+        self.changed();
+    }
+
+    pub fn set_width(&mut self, width: f32) {
+        self.style.width = width;
+        self.changed();
+    }
+
+    pub fn annotations(&self) -> &Annotations {
+        &self.annotations
+    }
+
+    pub fn undo(&mut self) {
+        if self.annotations.undo() {
+            self.changed();
+        }
+    }
+
+    pub fn redo(&mut self) {
+        if self.annotations.redo() {
+            self.changed();
+        }
+    }
+
+    /// Dragging, moving, or drawing.
+    pub fn is_busy(&self) -> bool {
+        self.is_dragging() || self.annotations.is_drawing()
+    }
+
+    /// `p` kept inside the selection (drawings never leave it).
+    fn clamp_to_selection(&self, p: Pos2) -> Pos2 {
+        match self.selected {
+            Some(sel) => pos2(
+                p.x.clamp(sel.min.x, sel.max.x),
+                p.y.clamp(sel.min.y, sel.max.y),
+            ),
+            None => p,
+        }
     }
 
     pub fn selection(&self) -> Option<Rect> {
@@ -172,13 +236,26 @@ impl Desktop {
             self.drag = Some((start, self.clamp_point(p)));
         }
         if let (Some(grab), Some(sel)) = (self.moving, self.selected) {
-            self.selected = Some(self.clamp_rect(Rect::from_min_size(p - grab, sel.size())));
+            let moved = self.clamp_rect(Rect::from_min_size(p - grab, sel.size()));
+            self.annotations.translate(moved.min - sel.min);
+            self.selected = Some(moved);
+        }
+        if self.annotations.is_drawing() {
+            let p = self.clamp_to_selection(p);
+            self.annotations.extend(p);
         }
         self.changed();
     }
 
     /// Primary button down at `p` (not on a toolbar or mode button).
     pub fn press(&mut self, p: Pos2) {
+        if self.tool != Tool::Move && self.selected.is_some() {
+            let p = self.clamp_to_selection(p);
+            self.annotations.begin(self.tool, p, self.style);
+            self.changed();
+            return;
+        }
+        let before = self.selected;
         match self.mode {
             CaptureMode::Area => match self.selected {
                 Some(sel) if sel.contains(p) => self.moving = Some(p - sel.min),
@@ -192,16 +269,27 @@ impl Desktop {
             }
             CaptureMode::AllScreens => self.selected = Some(self.bounds),
         }
+        if self.selected != before && self.moving.is_none() && self.drag.is_none() {
+            self.annotations.clear();
+        }
         self.changed();
     }
 
     /// Primary button up at `p`.
     pub fn release(&mut self, p: Pos2) {
+        if self.annotations.is_drawing() {
+            let p = self.clamp_to_selection(p);
+            self.annotations.extend(p);
+            self.annotations.finish();
+            self.changed();
+            return;
+        }
         self.moving = None;
         if let Some((start, _)) = self.drag.take() {
             let rect = Rect::from_two_pos(start, self.clamp_point(p));
             if rect.width() >= MIN_SELECTION_PX && rect.height() >= MIN_SELECTION_PX {
                 self.selected = Some(rect);
+                self.annotations.clear();
             }
         }
         self.changed();
@@ -218,6 +306,7 @@ impl Desktop {
             Some(p) => self.release(p),
             None => {
                 self.moving = None;
+                self.annotations.finish();
                 self.changed();
             }
         }
@@ -332,6 +421,7 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::annotation::{PALETTE, Shape, Tool, WIDTHS};
     use egui::{Rect, pos2, vec2};
 
     /// The user's layout: 3440x1440 main at (0,0); 1920x1080 to its left,
@@ -565,6 +655,127 @@ mod tests {
     #[test]
     fn controls_fall_back_to_the_first_monitor() {
         assert_eq!(desk(CaptureMode::Area).controls_monitor(), 0);
+    }
+
+    fn selected_area(d: &mut Desktop) {
+        drag(d, (100., 100.), (500., 400.));
+    }
+
+    #[test]
+    fn without_a_selection_a_drawing_tool_still_selects() {
+        let mut d = desk(CaptureMode::Area);
+        d.set_tool(Tool::Rect);
+        selected_area(&mut d);
+        assert!(d.annotations().is_empty());
+        assert_eq!(
+            d.confirm(),
+            Some(DeskRect {
+                x: 100,
+                y: 100,
+                w: 400,
+                h: 300
+            })
+        );
+    }
+
+    #[test]
+    fn with_a_tool_a_drag_draws_and_keeps_the_selection() {
+        let mut d = desk(CaptureMode::Area);
+        selected_area(&mut d);
+        d.set_tool(Tool::Arrow);
+        drag(&mut d, (150., 150.), (300., 250.));
+        assert_eq!(
+            d.confirm(),
+            Some(DeskRect {
+                x: 100,
+                y: 100,
+                w: 400,
+                h: 300
+            })
+        );
+        let shapes: Vec<_> = d.annotations().iter().map(|a| a.shape.clone()).collect();
+        assert_eq!(
+            shapes,
+            vec![Shape::Arrow(pos2(150., 150.), pos2(300., 250.))]
+        );
+    }
+
+    #[test]
+    fn drawings_stay_inside_the_selection() {
+        let mut d = desk(CaptureMode::Area);
+        selected_area(&mut d);
+        d.set_tool(Tool::Line);
+        drag(&mut d, (150., 150.), (900., -50.));
+        let shape = &d.annotations().iter().next().unwrap().shape;
+        assert_eq!(*shape, Shape::Line(pos2(150., 150.), pos2(500., 100.)));
+    }
+
+    #[test]
+    fn new_drawings_use_the_current_style() {
+        let mut d = desk(CaptureMode::Area);
+        selected_area(&mut d);
+        d.set_tool(Tool::Rect);
+        d.set_color(PALETTE[4]);
+        d.set_width(WIDTHS[2]);
+        drag(&mut d, (150., 150.), (300., 250.));
+        let style = d.annotations().iter().next().unwrap().style;
+        assert_eq!((style.color, style.width), (PALETTE[4], WIDTHS[2]));
+    }
+
+    #[test]
+    fn moving_the_selection_carries_the_drawings() {
+        let mut d = desk(CaptureMode::Area);
+        selected_area(&mut d);
+        d.set_tool(Tool::Line);
+        drag(&mut d, (150., 150.), (300., 250.));
+        d.set_tool(Tool::Move);
+        drag(&mut d, (200., 200.), (250., 260.));
+        let shape = &d.annotations().iter().next().unwrap().shape;
+        assert_eq!(*shape, Shape::Line(pos2(200., 210.), pos2(350., 310.)));
+    }
+
+    #[test]
+    fn a_new_selection_or_mode_clears_the_drawings() {
+        let mut d = desk(CaptureMode::Area);
+        selected_area(&mut d);
+        d.set_tool(Tool::Line);
+        drag(&mut d, (150., 150.), (300., 250.));
+        d.set_tool(Tool::Move);
+        drag(&mut d, (1000., 1000.), (1200., 1200.));
+        assert!(d.annotations().is_empty());
+
+        selected_area(&mut d);
+        d.set_tool(Tool::Line);
+        drag(&mut d, (150., 150.), (300., 250.));
+        d.set_mode(CaptureMode::Screen);
+        assert!(d.annotations().is_empty());
+    }
+
+    #[test]
+    fn undo_and_redo_reach_the_drawings() {
+        let mut d = desk(CaptureMode::Area);
+        selected_area(&mut d);
+        d.set_tool(Tool::Rect);
+        drag(&mut d, (150., 150.), (300., 250.));
+        let before = d.revision();
+        d.undo();
+        assert!(d.annotations().is_empty());
+        assert!(d.revision() > before);
+        d.redo();
+        assert_eq!(d.annotations().iter().count(), 1);
+    }
+
+    #[test]
+    fn a_release_without_position_finishes_a_drawing() {
+        let mut d = desk(CaptureMode::Area);
+        selected_area(&mut d);
+        d.set_tool(Tool::Pen);
+        d.pointer_moved(0, Some(pos2(150., 150.)));
+        d.press(pos2(150., 150.));
+        d.pointer_moved(0, Some(pos2(200., 200.)));
+        d.release_at_pointer();
+        assert!(!d.is_busy());
+        assert_eq!(d.annotations().iter().count(), 1);
     }
 
     #[test]

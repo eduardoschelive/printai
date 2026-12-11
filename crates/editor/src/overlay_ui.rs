@@ -405,7 +405,7 @@ fn handle_input(
             });
         if state.pressed.is_none() {
             desk.press(map.to_global(p));
-            state.dragging_here = desk.is_dragging();
+            state.dragging_here = desk.is_busy();
         }
     }
 
