@@ -157,6 +157,23 @@ impl OverlayWindow {
     /// Shows `capture` frozen under the dimmed overlay. The first frame is
     /// painted before the window becomes visible, so stale content never shows.
     pub fn show(&mut self, capture: &RgbaImage, focus: bool) {
+        self.set_capture(capture);
+        self.state = SelectionState::default();
+        self.redraw();
+        self.window.set_visible(true);
+        self.visible = true;
+        if focus {
+            self.window.focus_window();
+        }
+    }
+
+    /// Swaps the frozen capture while open, keeping the selection in progress.
+    pub fn replace_capture(&mut self, capture: &RgbaImage) {
+        self.set_capture(capture);
+        self.window.request_redraw();
+    }
+
+    fn set_capture(&mut self, capture: &RgbaImage) {
         let size = [capture.width(), capture.height()];
         let image = egui::ColorImage::from_rgba_unmultiplied(
             [size[0] as usize, size[1] as usize],
@@ -167,13 +184,6 @@ impl OverlayWindow {
                 .egui_ctx
                 .load_texture("capture", image, egui::TextureOptions::NEAREST);
         self.capture = Some((texture, size));
-        self.state = SelectionState::default();
-        self.redraw();
-        self.window.set_visible(true);
-        self.visible = true;
-        if focus {
-            self.window.focus_window();
-        }
     }
 
     /// Hides the window and frees the capture texture.

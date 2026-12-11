@@ -34,6 +34,34 @@ pub fn monitors_changed(current: &[MonitorKey], overlays: &[MonitorKey]) -> bool
     a != b
 }
 
+/// Gives each overlay (by monitor position) its capture: exact position
+/// matches first, then the nearest remaining capture for the rest.
+pub fn assign_captures(
+    positions: &[(i32, i32)],
+    captures: Vec<capture::MonitorCapture>,
+) -> Vec<Option<RgbaImage>> {
+    let mut left: Vec<Option<capture::MonitorCapture>> = captures.into_iter().map(Some).collect();
+    let mut take = |pick: &dyn Fn(&capture::MonitorCapture) -> Option<u32>| {
+        let best = left
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| c.as_ref().and_then(pick).map(|d| (d, i)))
+            .min()
+            .map(|(_, i)| i);
+        best.and_then(|i| left[i].take()).map(|c| c.image)
+    };
+    let mut assigned: Vec<Option<RgbaImage>> = positions
+        .iter()
+        .map(|&(x, y)| take(&|c| (c.x == x && c.y == y).then_some(0)))
+        .collect();
+    for (slot, &(x, y)) in assigned.iter_mut().zip(positions) {
+        if slot.is_none() {
+            *slot = take(&|c| Some((c.x - x).unsigned_abs() + (c.y - y).unsigned_abs()));
+        }
+    }
+    assigned
+}
+
 pub struct App {
     config: Config,
     config_path: Option<PathBuf>,
@@ -80,10 +108,34 @@ impl App {
             .collect()
     }
 
-    fn start_selection(&mut self, event_loop: &ActiveEventLoop) {
+    /// PrintScreen: opens the selection, or refreshes the frozen capture when
+    /// the selection is already open.
+    fn on_printscreen(&mut self, event_loop: &ActiveEventLoop) {
         if self.session.is_some() {
-            return;
+            self.recapture();
+        } else {
+            self.start_selection(event_loop);
         }
+    }
+
+    /// Captures every monitor and matches the images to the overlays.
+    fn capture_for_overlays(&self) -> Option<Vec<Option<RgbaImage>>> {
+        let captures = match capture::capture_all() {
+            Ok(captures) => captures,
+            Err(e) => {
+                log::error!("capture failed: {e}");
+                return None;
+            }
+        };
+        let positions: Vec<(i32, i32)> = self
+            .overlays
+            .iter()
+            .map(|o| (o.monitor_position().x, o.monitor_position().y))
+            .collect();
+        Some(assign_captures(&positions, captures))
+    }
+
+    fn start_selection(&mut self, event_loop: &ActiveEventLoop) {
         let current: Vec<MonitorKey> = event_loop
             .available_monitors()
             .map(|m| {
@@ -97,35 +149,22 @@ impl App {
         }
 
         let started = Instant::now();
-        let mut captures = match capture::capture_all() {
-            Ok(captures) => captures,
-            Err(e) => {
-                log::error!("capture failed: {e}");
-                return;
-            }
+        let Some(session) = self.capture_for_overlays() else {
+            return;
         };
         let captured_ms = started.elapsed().as_millis();
 
         let cursor = platform::cursor_position();
-        let mut session = Vec::with_capacity(self.overlays.len());
-        for overlay in &mut self.overlays {
+        for (overlay, image) in self.overlays.iter_mut().zip(&session) {
             let (p, s) = (overlay.monitor_position(), overlay.monitor_size());
-            // Exact position match first; nearest one as a fallback.
-            let best = captures
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, c)| (c.x - p.x).unsigned_abs() + (c.y - p.y).unsigned_abs())
-                .map(|(i, _)| i);
-            let Some(image) = best.map(|i| captures.swap_remove(i).image) else {
+            let Some(image) = image else {
                 log::warn!("no capture for monitor at ({}, {})", p.x, p.y);
-                session.push(None);
                 continue;
             };
             let focus = cursor.is_some_and(|(x, y)| {
                 x >= p.x && y >= p.y && x < p.x + s.width as i32 && y < p.y + s.height as i32
             });
-            overlay.show(&image, focus);
-            session.push(Some(image));
+            overlay.show(image, focus);
         }
 
         if session.iter().all(Option::is_none) {
@@ -137,6 +176,28 @@ impl App {
             started.elapsed().as_millis()
         );
         self.session = Some(session);
+    }
+
+    /// Replaces the frozen capture on every open overlay, keeping the
+    /// selection in progress. Overlays are excluded from screen capture
+    /// (see `platform::tweak_overlay`), so they don't end up in the image.
+    fn recapture(&mut self) {
+        let started = Instant::now();
+        let Some(fresh) = self.capture_for_overlays() else {
+            return;
+        };
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        for ((overlay, old), new) in self.overlays.iter_mut().zip(session.iter_mut()).zip(fresh) {
+            if let Some(image) = new
+                && overlay.is_visible()
+            {
+                overlay.replace_capture(&image);
+                *old = Some(image);
+            }
+        }
+        log::info!("recaptured in {} ms", started.elapsed().as_millis());
     }
 
     fn close_selection(&mut self) -> Option<Vec<Option<RgbaImage>>> {
@@ -207,13 +268,13 @@ impl ApplicationHandler<AppEvent> for App {
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: AppEvent) {
         match event {
-            AppEvent::PrintScreen => self.start_selection(event_loop),
-            AppEvent::Tray(e) if tray::is_left_click(&e) => self.start_selection(event_loop),
+            AppEvent::PrintScreen => self.on_printscreen(event_loop),
+            AppEvent::Tray(e) if tray::is_left_click(&e) => self.on_printscreen(event_loop),
             AppEvent::Tray(_) => {}
             AppEvent::Menu(e) => {
                 let Some(tray) = &self.tray else { return };
                 if e.id == tray.take_id {
-                    self.start_selection(event_loop);
+                    self.on_printscreen(event_loop);
                 } else if e.id == tray.save_id {
                     self.toggle_save();
                 } else if e.id == tray.quit_id {
@@ -244,6 +305,52 @@ impl ApplicationHandler<AppEvent> for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cap(x: i32, y: i32, tag: u8) -> capture::MonitorCapture {
+        capture::MonitorCapture {
+            x,
+            y,
+            image: RgbaImage::from_pixel(1, 1, image::Rgba([tag, 0, 0, 255])),
+        }
+    }
+
+    fn tags(assigned: &[Option<RgbaImage>]) -> Vec<Option<u8>> {
+        assigned
+            .iter()
+            .map(|i| i.as_ref().map(|i| i.get_pixel(0, 0).0[0]))
+            .collect()
+    }
+
+    #[test]
+    fn assigns_captures_by_exact_position() {
+        let assigned = assign_captures(
+            &[(0, 0), (-1920, 357)],
+            vec![cap(-1920, 357, 2), cap(0, 0, 1)],
+        );
+        assert_eq!(tags(&assigned), vec![Some(1), Some(2)]);
+    }
+
+    #[test]
+    fn assigns_nearest_capture_when_positions_differ_slightly() {
+        let assigned = assign_captures(&[(0, 0), (2560, 0)], vec![cap(2558, 1, 2), cap(1, 0, 1)]);
+        assert_eq!(tags(&assigned), vec![Some(1), Some(2)]);
+    }
+
+    #[test]
+    fn exact_match_is_not_stolen_by_an_earlier_overlay() {
+        // Overlay 0 has no exact capture; its nearest is overlay 1's exact one.
+        let assigned = assign_captures(
+            &[(0, 0), (1920, 0)],
+            vec![cap(1920, 0, 2), cap(-3000, 0, 1)],
+        );
+        assert_eq!(tags(&assigned), vec![Some(1), Some(2)]);
+    }
+
+    #[test]
+    fn overlay_without_capture_gets_none() {
+        let assigned = assign_captures(&[(0, 0), (1920, 0)], vec![cap(0, 0, 1)]);
+        assert_eq!(tags(&assigned), vec![Some(1), None]);
+    }
 
     #[test]
     fn same_set_any_order() {

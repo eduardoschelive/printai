@@ -176,8 +176,26 @@ pub fn cursor_position() -> Option<(i32, i32)> {
     Some((p.x, p.y))
 }
 
-/// Keeps overlay windows out of the taskbar and Alt+Tab.
+/// Keeps overlay windows out of the taskbar and Alt+Tab, and out of screen
+/// captures, so pressing PrintScreen with the overlay open captures the
+/// desktop underneath instead of the overlay itself.
 pub fn tweak_overlay(window: &winit::window::Window) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
+    };
     use winit::platform::windows::WindowExtWindows;
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
     window.set_skip_taskbar(true);
+    let hwnd = match window.window_handle().map(|h| h.as_raw()) {
+        Ok(RawWindowHandle::Win32(h)) => windows::Win32::Foundation::HWND(h.hwnd.get() as *mut _),
+        _ => {
+            log::warn!("overlay has no Win32 handle; it may show up in recaptures");
+            return;
+        }
+    };
+    // SAFETY: `hwnd` is the live top-level window owned by `window`.
+    if let Err(e) = unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) } {
+        log::warn!("excluding overlay from capture: {e}");
+    }
 }
