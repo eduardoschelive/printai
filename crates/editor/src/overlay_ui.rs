@@ -393,10 +393,16 @@ fn handle_input(
         && let Some(p) = input.pos
     {
         // The toolbar is drawn over the mode bar, so it wins where they overlap.
+        let controls_here = desk.controls_monitor() == view.monitor;
         state.pressed = bar
             .and_then(|b| b.hit(p))
             .map(Pressed::Toolbar)
-            .or_else(|| mode_bar_hit(map.screen, p).map(Pressed::Mode));
+            .or_else(|| {
+                controls_here
+                    .then(|| mode_bar_hit(map.screen, p))
+                    .flatten()
+                    .map(Pressed::Mode)
+            });
         if state.pressed.is_none() {
             desk.press(map.to_global(p));
             state.dragging_here = desk.is_dragging();
@@ -513,9 +519,10 @@ fn paint(
     // Cursor.
     let bar = toolbar_here(desk, map, view);
     let hovered_tool = bar.zip(input.hover).and_then(|(b, p)| b.hit(p));
+    let controls_here = desk.controls_monitor() == view.monitor;
     let hovered_mode = input
         .hover
-        .filter(|_| hovered_tool.is_none())
+        .filter(|_| hovered_tool.is_none() && controls_here)
         .and_then(|p| mode_bar_hit(screen, p));
     let over_selection = mode == CaptureMode::Area
         && matches!((desk.selection(), input.hover),
@@ -537,17 +544,19 @@ fn paint(
     pill.set(target_pill, now, SWITCH_TIME);
     animating |= pill.is_animating(now);
     let pill_rect = pill.value(now).translate(drop);
-    paint_mode_bar(
-        ctx,
-        painter,
-        screen,
-        view,
-        mode,
-        pill_rect,
-        hovered_mode,
-        drop,
-        fade,
-    );
+    if controls_here {
+        paint_mode_bar(
+            ctx,
+            painter,
+            screen,
+            view,
+            mode,
+            pill_rect,
+            hovered_mode,
+            drop,
+            fade,
+        );
+    }
 
     // Toolbar pops in when a selection appears.
     match (bar, state.tools_since) {
@@ -562,7 +571,7 @@ fn paint(
     }
 
     // Hint fades in whenever its text changes.
-    if !desk.is_dragging() {
+    if controls_here && !desk.is_dragging() {
         let text = hint(mode, desk.has_selection());
         let since = match state.hint {
             Some((current, since)) if current == text => since,
@@ -1147,6 +1156,24 @@ mod tests {
             Some(OverlayOutcome::ModeChanged(CaptureMode::Screen))
         );
         assert_eq!(h.desk.mode(), CaptureMode::Screen);
+    }
+
+    #[test]
+    fn the_mode_bar_is_only_on_the_controls_monitor() {
+        // Controls are on monitor 0 (no cursor given); this is monitor 1.
+        let mut h = Harness::on(1, CaptureMode::Area);
+        let c = mode_bar(screen())[1].1.center();
+        assert_eq!(h.frame(click(c.x, c.y)), None);
+        assert_eq!(h.desk.mode(), CaptureMode::Area);
+    }
+
+    #[test]
+    fn number_keys_switch_mode_on_any_monitor() {
+        let mut h = Harness::on(1, CaptureMode::Area);
+        assert_eq!(
+            h.frame(vec![key(Key::Num2)]),
+            Some(OverlayOutcome::ModeChanged(CaptureMode::Screen))
+        );
     }
 
     #[test]

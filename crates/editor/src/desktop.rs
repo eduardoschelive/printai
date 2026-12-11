@@ -51,6 +51,9 @@ pub struct Desktop {
     moving: Option<Vec2>,
     selected: Option<Rect>,
     highlight: Option<Tween<Rect>>,
+    /// The monitor showing the mode bar and hint: where PrintScreen was
+    /// pressed (the cursor's monitor), else the first one.
+    controls: usize,
     /// Per monitor: 1 when undimmed in Screen / All screens mode, 0 dimmed.
     lit: Vec<Tween<f32>>,
     revision: u64,
@@ -76,6 +79,7 @@ impl Desktop {
             moving: None,
             selected: None,
             highlight: None,
+            controls: hovered.unwrap_or(0),
             lit,
             revision: 0,
         }
@@ -95,6 +99,10 @@ impl Desktop {
             })
             .collect();
         Self::new(rects, mode, cursor.map(|(x, y)| pos2(x as f32, y as f32)))
+    }
+
+    pub fn controls_monitor(&self) -> usize {
+        self.controls
     }
 
     pub fn monitors(&self) -> &[Rect] {
@@ -546,6 +554,17 @@ mod tests {
         let h = d.highlight(0.0).unwrap();
         assert_eq!(h, Rect::from_min_max(pos2(100., 100.), pos2(400., 300.)));
         assert!(!d.is_animating(0.0));
+    }
+
+    #[test]
+    fn controls_go_on_the_monitor_where_printscreen_was_pressed() {
+        let d = Desktop::new(monitors(), CaptureMode::Area, Some(pos2(-100., 500.)));
+        assert_eq!(d.controls_monitor(), 1);
+    }
+
+    #[test]
+    fn controls_fall_back_to_the_first_monitor() {
+        assert_eq!(desk(CaptureMode::Area).controls_monitor(), 0);
     }
 
     #[test]
