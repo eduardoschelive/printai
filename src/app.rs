@@ -2,7 +2,7 @@
 //! clipboard and saving together on the winit event loop.
 
 use crate::config::{self, Config};
-use crate::platform::{self, capture, clipboard, save, tray};
+use crate::platform::{self, capture, clipboard, save, snipping, tray};
 use image::RgbaImage;
 use screenxoter_editor::geometry::PxRect;
 use screenxoter_editor::overlay_ui::OverlayOutcome;
@@ -15,14 +15,25 @@ use tray_icon::menu::MenuEvent;
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
 use winit::event::WindowEvent;
-use winit::event_loop::ActiveEventLoop;
+use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::window::WindowId;
 
 pub enum AppEvent {
     PrintScreen,
     Tray(TrayIconEvent),
     Menu(MenuEvent),
+    /// The user answered the Snipping Tool conflict question.
+    SnippingAnswer(SnippingAnswer),
 }
+
+pub enum SnippingAnswer {
+    Fixed,
+    FixFailed,
+    Declined,
+}
+
+const SNIPPING_TITLE: &str = "screenxoter";
+const SNIPPING_QUESTION: &str = "Windows is set to open Snipping Tool when you press Print Screen, so both open at the same time.\n\nTurn that off so Print Screen opens only screenxoter?\n\nYou can turn it back on any time in Settings > Accessibility > Keyboard.";
 
 /// A monitor as `(x, y, width, height)` in physical pixels.
 type MonitorKey = (i32, i32, u32, u32);
@@ -88,6 +99,7 @@ pub fn assign_captures(
 }
 
 pub struct App {
+    proxy: EventLoopProxy<AppEvent>,
     config: Config,
     config_path: Option<PathBuf>,
     tray: Option<tray::Tray>,
@@ -98,8 +110,13 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(config: Config, config_path: Option<PathBuf>) -> Self {
+    pub fn new(
+        proxy: EventLoopProxy<AppEvent>,
+        config: Config,
+        config_path: Option<PathBuf>,
+    ) -> Self {
         Self {
+            proxy,
             config,
             config_path,
             tray: None,
@@ -273,16 +290,62 @@ impl App {
         }
     }
 
-    fn toggle_save(&mut self) {
-        self.config.save_to_file = !self.config.save_to_file;
-        if let Some(tray) = &self.tray {
-            tray.set_save_checked(self.config.save_to_file);
+    /// Asks on a worker thread (the dialog blocks) whether to turn off
+    /// Snipping Tool's PrintScreen option, and turns it off on Yes.
+    fn ask_about_snipping(&self) {
+        let proxy = self.proxy.clone();
+        let spawned = std::thread::Builder::new()
+            .name("snipping-prompt".into())
+            .spawn(move || {
+                let answer = if !platform::ask_yes_no(SNIPPING_TITLE, SNIPPING_QUESTION) {
+                    SnippingAnswer::Declined
+                } else if let Err(e) = platform::disable_snipping_printscreen() {
+                    log::error!("{e}");
+                    SnippingAnswer::FixFailed
+                } else {
+                    log::info!("turned off Snipping Tool's PrintScreen option");
+                    SnippingAnswer::Fixed
+                };
+                let _ = proxy.send_event(AppEvent::SnippingAnswer(answer));
+            });
+        if let Err(e) = spawned {
+            log::error!("starting Snipping Tool prompt: {e}");
         }
+    }
+
+    fn on_snipping_answer(&mut self, answer: SnippingAnswer) {
+        match answer {
+            SnippingAnswer::Fixed => {
+                if let Some(tray) = &self.tray {
+                    tray.remove_fix_item();
+                }
+                if self.config.snipping_prompt_dismissed {
+                    self.config.snipping_prompt_dismissed = false;
+                    self.store_config();
+                }
+            }
+            SnippingAnswer::FixFailed => {}
+            SnippingAnswer::Declined => {
+                self.config.snipping_prompt_dismissed = true;
+                self.store_config();
+            }
+        }
+    }
+
+    fn store_config(&self) {
         if let Some(path) = &self.config_path
             && let Err(e) = config::store(path, &self.config)
         {
             log::error!("saving config: {e}");
         }
+    }
+
+    fn toggle_save(&mut self) {
+        self.config.save_to_file = !self.config.save_to_file;
+        if let Some(tray) = &self.tray {
+            tray.set_save_checked(self.config.save_to_file);
+        }
+        self.store_config();
     }
 }
 
@@ -306,9 +369,17 @@ impl ApplicationHandler<AppEvent> for App {
             return;
         }
         self.started = true;
-        match tray::create_tray(self.config.save_to_file) {
+        let conflict =
+            snipping::snipping_enabled(platform::read_snipping_value(), platform::windows_build());
+        match tray::create_tray(self.config.save_to_file, conflict) {
             Ok(tray) => self.tray = Some(tray),
             Err(e) => log::error!("{e}"),
+        }
+        if conflict {
+            log::info!("Snipping Tool also uses PrintScreen");
+            if !self.config.snipping_prompt_dismissed {
+                self.ask_about_snipping();
+            }
         }
         self.build_overlays(event_loop);
     }
@@ -318,12 +389,15 @@ impl ApplicationHandler<AppEvent> for App {
             AppEvent::PrintScreen => self.on_printscreen(event_loop),
             AppEvent::Tray(e) if tray::is_left_click(&e) => self.on_printscreen(event_loop),
             AppEvent::Tray(_) => {}
+            AppEvent::SnippingAnswer(answer) => self.on_snipping_answer(answer),
             AppEvent::Menu(e) => {
                 let Some(tray) = &self.tray else { return };
                 if e.id == tray.take_id {
                     self.on_printscreen(event_loop);
                 } else if e.id == tray.save_id {
                     self.toggle_save();
+                } else if e.id == tray.fix_id {
+                    self.ask_about_snipping();
                 } else if e.id == tray.quit_id {
                     event_loop.exit();
                 }

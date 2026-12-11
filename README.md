@@ -40,6 +40,6 @@ cargo test --workspace --target x86_64-pc-windows-gnu  # everything, runs on Win
 
 ## Troubleshooting
 
-**Snipping Tool opens together with screenxoter.** Turn off *Use the Print screen key to open screen capture* in Windows Settings > Accessibility > Keyboard.
+**Snipping Tool opens together with screenxoter.** Windows 11 opens Snipping Tool on PrintScreen by default, and a keyboard hook can't stop it. When screenxoter detects this it offers to turn that option off for you (you can also use *Fix PrintScreen conflict…* in the tray menu). To do it by hand, turn off *Use the Print screen key to open screen capture* in Settings > Accessibility > Keyboard.
 
 **Nothing happens on PrintScreen.** Check the log file above. Only one screenxoter runs at a time; a second one exits immediately.

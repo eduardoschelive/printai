@@ -8,8 +8,11 @@ const ICON_SIZE: u32 = 32;
 pub struct Tray {
     pub take_id: MenuId,
     pub save_id: MenuId,
+    pub fix_id: MenuId,
     pub quit_id: MenuId,
     save_item: CheckMenuItem,
+    fix_item: MenuItem,
+    menu: Menu,
     _icon: TrayIcon,
 }
 
@@ -17,21 +20,33 @@ impl Tray {
     pub fn set_save_checked(&self, on: bool) {
         self.save_item.set_checked(on);
     }
+
+    /// Removes "Fix PrintScreen conflict…" once the conflict is gone.
+    pub fn remove_fix_item(&self) {
+        let _ = self.menu.remove(&self.fix_item);
+    }
 }
 
 /// Builds the tray icon. Must run after the event loop has started.
-pub fn create_tray(save_to_file: bool) -> Result<Tray, String> {
+pub fn create_tray(save_to_file: bool, show_fix: bool) -> Result<Tray, String> {
     let take = MenuItem::new("Take screenshot", true, None);
     let save = CheckMenuItem::new("Also save to file", true, save_to_file, None);
+    let fix = MenuItem::new("Fix PrintScreen conflict…", true, None);
     let quit = MenuItem::new("Quit", true, None);
     let menu = Menu::new();
-    menu.append_items(&[&take, &save, &PredefinedMenuItem::separator(), &quit])
+    menu.append_items(&[&take, &save])
+        .map_err(|e| format!("building tray menu: {e}"))?;
+    if show_fix {
+        menu.append(&fix)
+            .map_err(|e| format!("building tray menu: {e}"))?;
+    }
+    menu.append_items(&[&PredefinedMenuItem::separator(), &quit])
         .map_err(|e| format!("building tray menu: {e}"))?;
 
     let icon = Icon::from_rgba(icon_rgba(), ICON_SIZE, ICON_SIZE)
         .map_err(|e| format!("building tray icon: {e}"))?;
     let tray = TrayIconBuilder::new()
-        .with_menu(Box::new(menu))
+        .with_menu(Box::new(menu.clone()))
         .with_menu_on_left_click(false)
         .with_tooltip("screenxoter")
         .with_icon(icon)
@@ -41,8 +56,11 @@ pub fn create_tray(save_to_file: bool) -> Result<Tray, String> {
     Ok(Tray {
         take_id: take.id().clone(),
         save_id: save.id().clone(),
+        fix_id: fix.id().clone(),
         quit_id: quit.id().clone(),
         save_item: save,
+        fix_item: fix,
+        menu,
         _icon: tray,
     })
 }

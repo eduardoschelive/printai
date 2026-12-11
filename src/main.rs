@@ -71,7 +71,7 @@ fn main() {
     };
 
     log::info!("screenxoter started");
-    let mut app = App::new(config, config_path);
+    let mut app = App::new(event_loop.create_proxy(), config, config_path);
     if let Err(e) = event_loop.run_app(&mut app) {
         log::error!("event loop: {e}");
     }

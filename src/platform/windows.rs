@@ -216,3 +216,131 @@ pub fn tweak_overlay(window: &winit::window::Window) {
         log::warn!("disabling overlay animations: {e}");
     }
 }
+
+const KEYBOARD_KEY: windows::core::PCWSTR = windows::core::w!("Control Panel\\Keyboard");
+const SNIPPING_VALUE: windows::core::PCWSTR = windows::core::w!("PrintScreenKeyForSnippingEnabled");
+
+/// `PrintScreenKeyForSnippingEnabled`, or `None` when it isn't set.
+pub fn read_snipping_value() -> Option<u32> {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+    let mut value: u32 = 0;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    // SAFETY: `value`/`size` are valid for writes and `size` matches `value`.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            KEYBOARD_KEY,
+            SNIPPING_VALUE,
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&raw mut value).cast()),
+            Some(&mut size),
+        )
+    };
+    status.is_ok().then_some(value)
+}
+
+/// The Windows build number, e.g. 26100; 0 if unknown.
+pub fn windows_build() -> u32 {
+    use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
+    let mut buf = [0u16; 16];
+    let mut size = std::mem::size_of_val(&buf) as u32;
+    // SAFETY: `buf`/`size` are valid for writes and `size` is the buffer's byte length.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            windows::core::w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"),
+            windows::core::w!("CurrentBuildNumber"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut size),
+        )
+    };
+    if status.is_err() {
+        return 0;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..len])
+        .trim()
+        .parse()
+        .unwrap_or(0)
+}
+
+/// Turns off "Use the Print screen key to open screen capture", exactly as the
+/// Settings app does: writes the value, then tells running apps that keyboard
+/// settings changed so it applies immediately. Only call after the user agreed.
+pub fn disable_snipping_printscreen() -> Result<(), String> {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_DWORD, RegSetKeyValueW};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        HWND_BROADCAST, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTINGCHANGE,
+    };
+    let off: u32 = 0;
+    // SAFETY: writes a DWORD from a valid pointer with its exact size.
+    let status = unsafe {
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            KEYBOARD_KEY,
+            SNIPPING_VALUE,
+            REG_DWORD.0,
+            Some((&raw const off).cast()),
+            std::mem::size_of::<u32>() as u32,
+        )
+    };
+    status
+        .ok()
+        .map_err(|e| format!("writing {SNIPPING_VALUE_NAME}: {e}"))?;
+    let mut result = 0usize;
+    // SAFETY: broadcast with a static NUL-terminated area name; `result` is writable.
+    let sent = unsafe {
+        SendMessageTimeoutW(
+            HWND_BROADCAST,
+            WM_SETTINGCHANGE,
+            WPARAM(0),
+            LPARAM(KEYBOARD_KEY.as_ptr() as isize),
+            SMTO_ABORTIFHUNG,
+            3000,
+            Some(&mut result),
+        )
+    };
+    if sent.0 == 0 {
+        log::warn!("broadcasting the keyboard setting change timed out");
+    }
+    Ok(())
+}
+
+const SNIPPING_VALUE_NAME: &str = "PrintScreenKeyForSnippingEnabled";
+
+/// Shows a native Yes/No question on top of everything; true for Yes.
+/// Blocks the calling thread, so call it off the event loop.
+pub fn ask_yes_no(title: &str, text: &str) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IDYES, MB_ICONQUESTION, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MessageBoxW,
+    };
+    let title: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+    let text: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+    // SAFETY: both strings are NUL-terminated and outlive the call.
+    let answer = unsafe {
+        MessageBoxW(
+            None,
+            windows::core::PCWSTR(text.as_ptr()),
+            windows::core::PCWSTR(title.as_ptr()),
+            MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND,
+        )
+    };
+    answer == IDYES
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Read-only; runs on the real Windows machine.
+    #[test]
+    #[ignore]
+    fn reads_snipping_option_and_build() {
+        let build = windows_build();
+        println!("build {build}, snipping value {:?}", read_snipping_value());
+        assert!(build > 10000);
+    }
+}

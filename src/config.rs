@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Config {
     pub save_to_file: bool,
+    /// The user said no to turning off Snipping Tool's PrintScreen option.
+    pub snipping_prompt_dismissed: bool,
 }
 
 /// Parses `key = value` lines. Blank lines, `#` comments, unknown keys and
@@ -18,17 +20,23 @@ pub fn parse(text: &str) -> Config {
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
-        if key.trim() == "save_to_file"
-            && let Ok(on) = value.trim().parse()
-        {
-            config.save_to_file = on;
+        let Ok(on) = value.trim().parse() else {
+            continue;
+        };
+        match key.trim() {
+            "save_to_file" => config.save_to_file = on,
+            "snipping_prompt_dismissed" => config.snipping_prompt_dismissed = on,
+            _ => {}
         }
     }
     config
 }
 
 pub fn render(config: &Config) -> String {
-    format!("save_to_file = {}\n", config.save_to_file)
+    format!(
+        "save_to_file = {}\nsnipping_prompt_dismissed = {}\n",
+        config.save_to_file, config.snipping_prompt_dismissed
+    )
 }
 
 /// Reads the config; a missing file means defaults, an unreadable one is logged.
@@ -60,6 +68,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn parse_snipping_prompt_dismissed() {
+        assert!(parse("snipping_prompt_dismissed = true").snipping_prompt_dismissed);
+    }
+
+    #[test]
+    fn render_roundtrips_every_field() {
+        let config = Config {
+            save_to_file: true,
+            snipping_prompt_dismissed: true,
+        };
+        assert_eq!(parse(&render(&config)), config);
+    }
+
+    #[test]
     fn parse_true() {
         assert!(parse("save_to_file = true").save_to_file);
     }
@@ -76,7 +98,10 @@ mod tests {
     fn roundtrip_through_disk() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sub/config.txt");
-        let config = Config { save_to_file: true };
+        let config = Config {
+            save_to_file: true,
+            ..Config::default()
+        };
         store(&path, &config).unwrap();
         assert_eq!(load(&path), config);
     }
