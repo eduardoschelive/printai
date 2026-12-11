@@ -2,6 +2,7 @@
 //! This crate must never depend on OS-specific APIs.
 
 pub mod anim;
+pub mod annotation;
 pub mod blur;
 pub mod compose;
 pub mod desktop;
