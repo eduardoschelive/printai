@@ -21,9 +21,9 @@ impl Tray {
 
 /// Builds the tray icon. Must run after the event loop has started.
 pub fn create_tray(save_to_file: bool) -> Result<Tray, String> {
-    let take = MenuItem::new("Tirar print", true, None);
-    let save = CheckMenuItem::new("Também salvar em arquivo", true, save_to_file, None);
-    let quit = MenuItem::new("Sair", true, None);
+    let take = MenuItem::new("Take screenshot", true, None);
+    let save = CheckMenuItem::new("Also save to file", true, save_to_file, None);
+    let quit = MenuItem::new("Quit", true, None);
     let menu = Menu::new();
     menu.append_items(&[&take, &save, &PredefinedMenuItem::separator(), &quit])
         .map_err(|e| format!("building tray menu: {e}"))?;

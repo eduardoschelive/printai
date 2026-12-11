@@ -5,7 +5,7 @@ A screenshot tool for Windows that lives in the system tray.
 Press **PrintScreen**: the screen freezes under a dimmed overlay. Drag to select an area, release, and the selection goes to the clipboard. Esc or right click cancels.
 
 - **Left click on the tray icon** does the same as PrintScreen.
-- **Right click on the tray icon** opens the menu: *Tirar print*, *Também salvar em arquivo* (also save a PNG), *Sair*.
+- **Right click on the tray icon** opens the menu: *Take screenshot*, *Also save to file* (also save a PNG), *Quit*.
 - **Win+PrtSc and Alt+PrtSc** keep their normal Windows behavior.
 
 ## Build
