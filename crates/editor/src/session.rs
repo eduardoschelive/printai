@@ -26,9 +26,8 @@ impl Session {
     pub fn export(&self, rect: PxRect) -> RgbaImage {
         let out =
             image::imageops::crop_imm(&self.capture, rect.x, rect.y, rect.w, rect.h).to_image();
-        for annotation in &self.annotations {
-            match *annotation {}
-        }
+        // `Annotation` has no variants yet; render `self.annotations` onto
+        // `out` here once it does.
         out
     }
 }
