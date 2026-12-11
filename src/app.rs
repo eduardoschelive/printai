@@ -34,6 +34,17 @@ pub fn monitors_changed(current: &[MonitorKey], overlays: &[MonitorKey]) -> bool
     a != b
 }
 
+/// True when the overlays no longer fit the monitors: either the monitor set
+/// changed, or Windows moved/resized a hidden overlay window (e.g. after a
+/// monitor slept or a dock reconnected) while the monitor set stayed the same.
+pub fn overlays_stale(
+    current: &[MonitorKey],
+    overlay_monitors: &[MonitorKey],
+    overlay_windows: &[MonitorKey],
+) -> bool {
+    monitors_changed(current, overlay_monitors) || monitors_changed(current, overlay_windows)
+}
+
 /// Gives each overlay (by monitor position) its capture: exact position
 /// matches first, then the nearest remaining capture for the rest.
 pub fn assign_captures(
@@ -95,14 +106,32 @@ impl App {
                 Err(e) => log::error!("creating overlay window: {e}"),
             }
         }
-        log::info!("{} overlay window(s) ready", self.overlays.len());
+        log::info!(
+            "{} overlay window(s) ready; monitors {:?}, windows {:?}",
+            self.overlays.len(),
+            self.overlay_monitor_keys(),
+            self.overlay_window_keys()
+        );
     }
 
-    fn overlay_keys(&self) -> Vec<MonitorKey> {
+    fn overlay_monitor_keys(&self) -> Vec<MonitorKey> {
         self.overlays
             .iter()
             .map(|o| {
                 let (p, s) = (o.monitor_position(), o.monitor_size());
+                (p.x, p.y, s.width, s.height)
+            })
+            .collect()
+    }
+
+    /// Where the overlay windows actually are now.
+    fn overlay_window_keys(&self) -> Vec<MonitorKey> {
+        self.overlays
+            .iter()
+            .map(|o| {
+                let window = o.window();
+                let p = window.outer_position().unwrap_or_default();
+                let s = window.outer_size();
                 (p.x, p.y, s.width, s.height)
             })
             .collect()
@@ -143,8 +172,12 @@ impl App {
                 (p.x, p.y, s.width, s.height)
             })
             .collect();
-        if monitors_changed(&current, &self.overlay_keys()) {
-            log::info!("monitors changed, rebuilding overlays");
+        if overlays_stale(
+            &current,
+            &self.overlay_monitor_keys(),
+            &self.overlay_window_keys(),
+        ) {
+            log::info!("monitors or overlay windows changed, rebuilding overlays");
             self.build_overlays(event_loop);
         }
 
@@ -350,6 +383,19 @@ mod tests {
     fn overlay_without_capture_gets_none() {
         let assigned = assign_captures(&[(0, 0), (1920, 0)], vec![cap(0, 0, 1)]);
         assert_eq!(tags(&assigned), vec![Some(1), None]);
+    }
+
+    #[test]
+    fn overlays_fresh_when_monitors_and_windows_match() {
+        let m = [(0, 0, 3440, 1440), (-1920, 357, 1920, 1080)];
+        assert!(!overlays_stale(&m, &m, &m));
+    }
+
+    #[test]
+    fn overlays_stale_when_windows_moved_but_monitors_did_not() {
+        let m = [(0, 0, 3440, 1440), (-1920, 357, 1920, 1080)];
+        let moved = [(0, 0, 3440, 1440), (0, 0, 1920, 1080)];
+        assert!(overlays_stale(&m, &m, &moved));
     }
 
     #[test]
