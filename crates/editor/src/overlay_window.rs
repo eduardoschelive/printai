@@ -225,6 +225,20 @@ impl OverlayWindow {
         }
     }
 
+    /// Drops the selection (it moved to another monitor).
+    pub fn drop_selection(&mut self) {
+        self.state.clear_selection();
+        self.window.request_redraw();
+    }
+
+    /// Takes over a selection being moved from another monitor and focuses
+    /// this window so Enter/Esc reach it.
+    pub fn adopt_move(&mut self, size_px: [u32; 2], grab_px: [f32; 2]) {
+        self.state.adopt_move(size_px, grab_px);
+        self.window.focus_window();
+        self.window.request_redraw();
+    }
+
     /// Switches the capture mode, dropping any selection in progress.
     pub fn set_mode(&mut self, mode: CaptureMode) {
         self.mode = mode;
@@ -334,7 +348,12 @@ impl OverlayWindow {
             }
         });
         self.egui.paint(&self.window);
-        if let Err(e) = self.gl_surface.swap_buffers(&self.gl_context) {
+        // A hidden window's frame is only for freeing textures. Presenting it
+        // would flash an empty (black) frame while Windows is still taking
+        // the window off screen.
+        if self.visible
+            && let Err(e) = self.gl_surface.swap_buffers(&self.gl_context)
+        {
             log::error!("swapping buffers: {e}");
         }
         if self.visible && self.state.close_finished() {

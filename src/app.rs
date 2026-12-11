@@ -47,6 +47,15 @@ pub fn monitors_changed(current: &[MonitorKey], overlays: &[MonitorKey]) -> bool
     a != b
 }
 
+/// Index of the monitor containing `point` (physical pixels), if any.
+pub fn monitor_at(monitors: &[MonitorKey], point: (i32, i32)) -> Option<usize> {
+    let (px, py) = (i64::from(point.0), i64::from(point.1));
+    monitors.iter().position(|&(x, y, w, h)| {
+        let (x, y) = (i64::from(x), i64::from(y));
+        px >= x && py >= y && px < x + i64::from(w) && py < y + i64::from(h)
+    })
+}
+
 /// Where overlay windows should be for these monitors (slightly shorter than
 /// the monitor, see `WINDOW_HEIGHT_INSET_PX`).
 pub fn expected_window_keys(monitors: &[MonitorKey]) -> Vec<MonitorKey> {
@@ -290,6 +299,25 @@ impl App {
         self.session.take()
     }
 
+    /// The selection being moved on overlay `from` left its monitor: give it
+    /// to the overlay under the pointer, which keeps moving it.
+    fn hand_off_move(&mut self, from: usize, size_px: [u32; 2], grab_px: [f32; 2]) {
+        let Some(cursor) = platform::cursor_position() else {
+            return;
+        };
+        let Some(to) = monitor_at(&self.overlay_monitor_keys(), cursor) else {
+            return; // Between monitors: keep it where it is.
+        };
+        if to == from || !self.overlays[to].is_visible() {
+            return;
+        }
+        // The source window holds the mouse capture while the button is down;
+        // release it so the target window gets the pointer.
+        platform::release_mouse_capture();
+        self.overlays[from].drop_selection();
+        self.overlays[to].adopt_move(size_px, grab_px);
+    }
+
     /// Applies a capture mode to every overlay and remembers it.
     fn set_mode(&mut self, mode: CaptureMode) {
         for overlay in &mut self.overlays {
@@ -474,6 +502,9 @@ impl ApplicationHandler<AppEvent> for App {
             Some(OverlayOutcome::Selected(rect)) => self.finish(index, rect),
             Some(OverlayOutcome::SelectedAll) => self.finish_all(),
             Some(OverlayOutcome::ModeChanged(mode)) => self.set_mode(mode),
+            Some(OverlayOutcome::MovedOut { size_px, grab_px }) => {
+                self.hand_off_move(index, size_px, grab_px);
+            }
             Some(OverlayOutcome::Cancelled) => {
                 self.close_selection(Flash::None);
             }
@@ -530,6 +561,17 @@ mod tests {
     fn overlay_without_capture_gets_none() {
         let assigned = assign_captures(&[(0, 0), (1920, 0)], vec![cap(0, 0, 1)]);
         assert_eq!(tags(&assigned), vec![Some(1), None]);
+    }
+
+    #[test]
+    fn finds_the_monitor_under_a_point() {
+        let monitors = [(0, 0, 3440, 1440), (-1920, 357, 1920, 1080)];
+        assert_eq!(monitor_at(&monitors, (100, 100)), Some(0));
+        assert_eq!(monitor_at(&monitors, (-1, 400)), Some(1));
+        assert_eq!(monitor_at(&monitors, (-1920, 357)), Some(1));
+        // Edges are exclusive; the gap above the left monitor is nobody's.
+        assert_eq!(monitor_at(&monitors, (3440, 100)), None);
+        assert_eq!(monitor_at(&monitors, (-100, 100)), None);
     }
 
     #[test]
