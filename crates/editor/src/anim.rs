@@ -8,6 +8,25 @@ pub fn ease_out_cubic(t: f32) -> f32 {
     1.0 - (1.0 - t).powi(3)
 }
 
+/// Slow start, fast middle, gentle stop; `t` is clamped to 0..=1.
+pub fn ease_in_out_cubic(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    if t < 0.5 {
+        4.0 * t * t * t
+    } else {
+        1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
+    }
+}
+
+/// Linear 0..=1 progress of an animation that started at `start` and lasts
+/// `duration` seconds.
+fn linear_progress(start: f64, now: f64, duration: f32) -> f32 {
+    if duration <= 0.0 {
+        return 1.0;
+    }
+    (((now - start) as f32) / duration).clamp(0.0, 1.0)
+}
+
 /// Eased 0..=1 progress of an animation that started at `start` and lasts
 /// `duration` seconds.
 pub fn progress(start: f64, now: f64, duration: f32) -> f32 {
@@ -34,14 +53,25 @@ impl Lerp for Rect {
     }
 }
 
-/// Animates towards a target with ease-out; retargeting mid-flight continues
-/// smoothly from wherever the value currently is.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// Animates towards a target (ease-out by default); retargeting mid-flight
+/// continues smoothly from wherever the value currently is.
+#[derive(Debug, Clone, Copy)]
 pub struct Tween<T: Lerp> {
     from: T,
     to: T,
     start: f64,
     duration: f32,
+    ease: fn(f32) -> f32,
+}
+
+impl<T: Lerp> PartialEq for Tween<T> {
+    /// Compares the animation, not the easing function.
+    fn eq(&self, other: &Self) -> bool {
+        self.from == other.from
+            && self.to == other.to
+            && self.start == other.start
+            && self.duration == other.duration
+    }
 }
 
 impl<T: Lerp> Tween<T> {
@@ -51,11 +81,18 @@ impl<T: Lerp> Tween<T> {
             to: value,
             start: 0.0,
             duration: 0.0,
+            ease: ease_out_cubic,
         }
     }
 
+    pub fn with_easing(mut self, ease: fn(f32) -> f32) -> Self {
+        self.ease = ease;
+        self
+    }
+
     pub fn value(&self, now: f64) -> T {
-        T::lerp(self.from, self.to, progress(self.start, now, self.duration))
+        let t = (self.ease)(linear_progress(self.start, now, self.duration));
+        T::lerp(self.from, self.to, t)
     }
 
     pub fn target(&self) -> T {
@@ -75,11 +112,11 @@ impl<T: Lerp> Tween<T> {
 
     /// Jumps straight to `value`.
     pub fn snap(&mut self, value: T) {
-        *self = Self::new(value);
+        *self = Self::new(value).with_easing(self.ease);
     }
 
     pub fn is_animating(&self, now: f64) -> bool {
-        progress(self.start, now, self.duration) < 1.0
+        linear_progress(self.start, now, self.duration) < 1.0
     }
 }
 
@@ -96,6 +133,23 @@ mod tests {
         assert_eq!(ease_out_cubic(2.0), 1.0);
         // Ease-out: more than half way at the midpoint.
         assert!(ease_out_cubic(0.5) > 0.8);
+    }
+
+    #[test]
+    fn ease_in_out_cubic_starts_slow_and_is_symmetric() {
+        assert_eq!(ease_in_out_cubic(0.0), 0.0);
+        assert_eq!(ease_in_out_cubic(1.0), 1.0);
+        assert_eq!(ease_in_out_cubic(0.5), 0.5);
+        assert!(ease_in_out_cubic(0.1) < 0.05);
+        assert!((ease_in_out_cubic(0.2) + ease_in_out_cubic(0.8) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_tween_can_use_another_easing() {
+        let mut t = Tween::new(0.0_f32).with_easing(ease_in_out_cubic);
+        t.set(100.0, 0.0, 1.0);
+        assert!((t.value(0.5) - 50.0).abs() < 1e-3);
+        assert!(t.value(0.1) < 5.0);
     }
 
     #[test]

@@ -33,6 +33,7 @@ const BAR_PADDING: f32 = 4.0;
 const PANEL_RADIUS: u8 = 12;
 const BUTTON_RADIUS: u8 = 8;
 const ICON: f32 = 14.0;
+const FRAME_RADIUS: u8 = 10;
 
 // Timing, in seconds.
 const OPEN_TIME: f32 = 0.16;
@@ -459,31 +460,32 @@ fn paint(
     let highlight = desk.highlight(now).map(|r| map.rect_to_local(r));
     animating |= desk.is_animating(now);
     let hole = highlight.map_or(Rect::NOTHING, |r| r.intersect(screen));
-    paint_dim(
-        painter,
-        screen,
-        if hole.is_positive() {
-            hole
-        } else {
-            Rect::NOTHING
-        },
-        fade,
-    );
-    if let Some(rect) = highlight
-        && hole.is_positive()
-    {
-        match mode {
-            CaptureMode::Area => {
+    match mode {
+        CaptureMode::Area => {
+            let cut = if hole.is_positive() {
+                hole
+            } else {
+                Rect::NOTHING
+            };
+            paint_dim(painter, screen, cut, fade);
+            if let Some(rect) = highlight
+                && hole.is_positive()
+            {
                 let stroke = Stroke::new(1.0, Color32::WHITE.gamma_multiply(fade));
                 painter.rect_stroke(rect, 0.0, stroke, StrokeKind::Outside);
             }
-            CaptureMode::Screen => {
-                let stroke = Stroke::new(2.0, ACCENT.gamma_multiply(fade));
-                painter.rect_stroke(rect, 0.0, stroke, StrokeKind::Inside);
-            }
-            CaptureMode::AllScreens => {
-                let stroke = Stroke::new(2.0, ACCENT.gamma_multiply(fade));
-                painter.rect_stroke(screen, 0.0, stroke, StrokeKind::Inside);
+        }
+        CaptureMode::Screen | CaptureMode::AllScreens => {
+            // Each monitor cross-fades between dimmed and lit; the frame
+            // travels on its own, so nothing wipes across the screen.
+            let lit = desk.lit(view.monitor, now);
+            paint_dim(painter, screen, Rect::NOTHING, fade * (1.0 - lit));
+            let frame = match mode {
+                CaptureMode::AllScreens => Some((screen, fade * lit)),
+                _ => highlight.map(|r| (r, fade)),
+            };
+            if let Some((rect, alpha)) = frame {
+                paint_frame(painter, rect, alpha);
             }
         }
     }
@@ -565,6 +567,24 @@ fn paint(
     }
 
     animating
+}
+
+/// The Screen / All screens frame: a rounded purple border with a soft glow
+/// fading inwards (the frame hugs the monitor's edge, so it can't glow out).
+fn paint_frame(painter: &Painter, rect: Rect, alpha: f32) {
+    if alpha <= 0.0 {
+        return;
+    }
+    const GLOW: [(f32, f32); 4] = [(3.0, 0.22), (6.0, 0.12), (10.0, 0.06), (15.0, 0.03)];
+    for (inset, strength) in GLOW {
+        let r = rect.shrink(inset);
+        if r.is_positive() {
+            let stroke = Stroke::new(4.0, ACCENT.gamma_multiply(strength * alpha));
+            painter.rect_stroke(r, FRAME_RADIUS, stroke, StrokeKind::Middle);
+        }
+    }
+    let stroke = Stroke::new(2.5, ACCENT_LIGHT.gamma_multiply(alpha));
+    painter.rect_stroke(rect, FRAME_RADIUS, stroke, StrokeKind::Inside);
 }
 
 /// Dims everything except `hole`, with four bands.

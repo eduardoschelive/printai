@@ -3,14 +3,20 @@
 //! them. Every overlay window feeds its pointer input here and paints only
 //! the part that falls on its monitor.
 
-use crate::anim::Tween;
+use crate::anim::{Tween, ease_in_out_cubic};
 pub use crate::overlay_ui::CaptureMode;
 use egui::{Pos2, Rect, Vec2, pos2};
 
 /// Drags narrower or shorter than this (in pixels) are accidental clicks.
 pub const MIN_SELECTION_PX: f32 = 4.0;
-/// How long the highlight takes to slide/resize to a new target, in seconds.
-const MORPH_TIME: f32 = 0.2;
+/// How long the Screen frame takes to slide/resize to another monitor.
+const SLIDE_TIME: f32 = 0.32;
+/// How long a highlight takes to appear the first time.
+const APPEAR_TIME: f32 = 0.2;
+/// It appears at this fraction of its size, then settles to full size.
+const APPEAR_SCALE: f32 = 0.94;
+/// How long a monitor takes to light up or dim down.
+const LIT_TIME: f32 = 0.22;
 
 /// A rectangle on the desktop in whole physical pixels; may be negative.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +57,8 @@ pub struct Desktop {
     moving: Option<Vec2>,
     selected: Option<Rect>,
     highlight: Option<Tween<Rect>>,
+    /// Per monitor: 1 when undimmed in Screen / All screens mode, 0 dimmed.
+    lit: Vec<Tween<f32>>,
     revision: u64,
 }
 
@@ -63,6 +71,7 @@ impl Desktop {
             .reduce(|a, b| a.union(b))
             .unwrap_or(Rect::NOTHING);
         let hovered = cursor.and_then(|c| monitors.iter().position(|m| m.contains(c)));
+        let lit = vec![Tween::new(0.0); monitors.len()];
         Self {
             monitors,
             bounds,
@@ -73,6 +82,7 @@ impl Desktop {
             moving: None,
             selected: None,
             highlight: None,
+            lit,
             revision: 0,
         }
     }
@@ -223,13 +233,27 @@ impl Desktop {
         }
     }
 
-    /// What to keep undimmed now, animating between targets. Screen mode's
-    /// highlight grows from its monitor's center the first time, then slides
-    /// and resizes between monitors.
+    /// What to keep undimmed now, animating between targets. In Screen mode
+    /// this is a frame that first appears slightly smaller and settles, then
+    /// slides and resizes from monitor to monitor; while it travels, the
+    /// monitors cross-fade between lit and dimmed (see `lit`).
     pub fn highlight(&mut self, now: f64) -> Option<Rect> {
+        let screen_target = self
+            .selected
+            .and_then(|r| self.monitors.iter().position(|m| *m == r))
+            .or(self.hovered);
+        for (i, lit) in self.lit.iter_mut().enumerate() {
+            let on = match self.mode {
+                CaptureMode::Area => false,
+                CaptureMode::Screen => screen_target == Some(i),
+                CaptureMode::AllScreens => true,
+            };
+            lit.set(if on { 1.0 } else { 0.0 }, now, LIT_TIME);
+        }
+
         let target = match self.mode {
             CaptureMode::Area => self.current_rect(),
-            CaptureMode::Screen => self.selected.or(self.hovered.map(|m| self.monitors[m])),
+            CaptureMode::Screen => self.selected.or(screen_target.map(|m| self.monitors[m])),
             CaptureMode::AllScreens => Some(self.bounds),
         };
         let Some(target) = target else {
@@ -237,23 +261,27 @@ impl Desktop {
             return None;
         };
         match self.highlight.as_mut() {
+            None if self.mode == CaptureMode::Area => self.highlight = Some(Tween::new(target)),
             None => {
-                let mut tween = Tween::new(Rect::from_center_size(target.center(), Vec2::ZERO));
-                if self.mode == CaptureMode::Area {
-                    tween.snap(target);
-                } else {
-                    tween.set(target, now, MORPH_TIME);
-                }
-                self.highlight = Some(tween);
+                let start = Rect::from_center_size(target.center(), target.size() * APPEAR_SCALE);
+                let mut tween = Tween::new(start);
+                tween.set(target, now, APPEAR_TIME);
+                self.highlight = Some(tween.with_easing(ease_in_out_cubic));
             }
-            Some(tween) if self.drag.is_some() || self.moving.is_some() => tween.snap(target),
-            Some(tween) => tween.set(target, now, MORPH_TIME),
+            Some(tween) if self.mode == CaptureMode::Area => tween.snap(target),
+            Some(tween) => tween.set(target, now, SLIDE_TIME),
         }
         self.highlight.map(|t| t.value(now))
     }
 
+    /// How lit monitor `i` is now: 1 undimmed, 0 dimmed (Screen / All screens).
+    pub fn lit(&self, i: usize, now: f64) -> f32 {
+        self.lit.get(i).map_or(0.0, |t| t.value(now))
+    }
+
     pub fn is_animating(&self, now: f64) -> bool {
         self.highlight.is_some_and(|t| t.is_animating(now))
+            || self.lit.iter().any(|t| t.is_animating(now))
     }
 
     fn monitor_at(&self, p: Pos2) -> Option<usize> {
@@ -462,16 +490,45 @@ mod tests {
     }
 
     #[test]
+    fn screen_highlight_first_appears_slightly_smaller_then_settles() {
+        let mut d = Desktop::new(monitors(), CaptureMode::Screen, Some(pos2(100., 100.)));
+        let first = d.highlight(0.0).unwrap();
+        assert!((first.width() - 3440.0 * 0.94).abs() < 1.0);
+        assert_eq!(first.center(), monitors()[0].center());
+        assert_eq!(d.highlight(10.0).unwrap(), monitors()[0]);
+    }
+
+    #[test]
+    fn screen_mode_crossfades_which_monitor_is_lit() {
+        let mut d = Desktop::new(monitors(), CaptureMode::Screen, Some(pos2(100., 100.)));
+        d.highlight(0.0);
+        assert_eq!(d.lit(0, 0.0), 0.0);
+        assert_eq!(d.lit(0, 10.0), 1.0);
+        assert_eq!(d.lit(1, 10.0), 0.0);
+        d.pointer_moved(1, Some(pos2(-100., 500.)));
+        d.highlight(10.0);
+        let (old, new) = (d.lit(0, 10.1), d.lit(1, 10.1));
+        assert!(old > 0.0 && old < 1.0 && new > 0.0 && new < 1.0);
+        assert_eq!((d.lit(0, 20.0), d.lit(1, 20.0)), (0.0, 1.0));
+        assert!(d.is_animating(10.1));
+    }
+
+    #[test]
+    fn all_screens_lights_every_monitor() {
+        let mut d = desk(CaptureMode::AllScreens);
+        d.highlight(0.0);
+        assert_eq!((d.lit(0, 10.0), d.lit(1, 10.0)), (1.0, 1.0));
+    }
+
+    #[test]
     fn screen_highlight_slides_to_the_hovered_monitor() {
         let mut d = Desktop::new(monitors(), CaptureMode::Screen, Some(pos2(100., 100.)));
-        // First appearance grows from the monitor's center.
-        let first = d.highlight(0.0).unwrap();
-        assert!(first.width() < 1.0);
+        d.highlight(0.0);
         assert_eq!(d.highlight(10.0).unwrap(), monitors()[0]);
         // Hovering the other monitor slides and resizes towards it.
         d.pointer_moved(1, Some(pos2(-100., 500.)));
         d.highlight(10.0);
-        let mid = d.highlight(10.1).unwrap();
+        let mid = d.highlight(10.16).unwrap();
         assert!(mid.min.x < 0.0 && mid.min.x > -1920.0);
         assert!(mid.width() < 3440.0 && mid.width() > 1920.0);
         assert_eq!(d.highlight(20.0).unwrap(), monitors()[1]);
