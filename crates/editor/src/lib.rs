@@ -1,7 +1,4 @@
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn smoke() {
-        assert_eq!(2 + 2, 4);
-    }
-}
+//! Portable screenshot editor: selection, session/export, and overlay windows.
+//! This crate must never depend on OS-specific APIs.
+
+pub mod geometry;
