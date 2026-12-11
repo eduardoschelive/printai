@@ -1,9 +1,8 @@
 //! Windows-only pieces: the PrintScreen keyboard hook, the single-instance
 //! mutex, and the cursor position.
 
-use super::hotkey::{HookDecision, KeyMsg, Mods, decide};
+use super::hotkey::{HookDecision, KeyMsg, KeyState, Mods, decide};
 use std::sync::OnceLock;
-use std::sync::atomic::AtomicBool;
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 use windows::Win32::Foundation::{
@@ -24,7 +23,7 @@ use windows::core::w;
 type Trigger = Box<dyn Fn() + Send + Sync>;
 
 static TRIGGER: OnceLock<Trigger> = OnceLock::new();
-static HELD: AtomicBool = AtomicBool::new(false);
+static KEY_STATE: KeyState = KeyState::new();
 
 /// Keeps the hook thread alive; dropping it removes the hook.
 pub struct HookGuard {
@@ -119,7 +118,8 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
                     alt: false,
                 }
             };
-            match decide(is_printscreen, msg, mods, &HELD) {
+            let decision = decide(is_printscreen, msg, mods, info.time, &KEY_STATE);
+            match decision {
                 HookDecision::PassThrough => {}
                 HookDecision::Swallow => return LRESULT(1),
                 HookDecision::SwallowAndTrigger => {
