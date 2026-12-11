@@ -2,4 +2,6 @@
 //! This crate must never depend on OS-specific APIs.
 
 pub mod geometry;
+pub mod overlay_ui;
+pub mod overlay_window;
 pub mod session;

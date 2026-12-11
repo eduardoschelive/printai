@@ -1,0 +1,236 @@
+//! One borderless, always-on-top overlay window per monitor, each with its own
+//! OpenGL context and egui instance. Created hidden at startup; `show` only
+//! uploads the capture and makes it visible, so PrintScreen responds at once.
+
+use crate::overlay_ui::{OverlayOutcome, SelectionState, overlay_ui};
+use egui_glow::EguiGlow;
+use glutin::config::ConfigTemplateBuilder;
+use glutin::context::{
+    ContextApi, ContextAttributesBuilder, NotCurrentGlContext, PossiblyCurrentContext,
+    PossiblyCurrentGlContext,
+};
+use glutin::display::{GetGlDisplay, GlDisplay};
+use glutin::surface::{GlSurface, Surface, SurfaceAttributesBuilder, WindowSurface};
+use glutin_winit::{ApiPreference, DisplayBuilder, GlWindow};
+use image::RgbaImage;
+use raw_window_handle::HasWindowHandle;
+use std::ffi::CString;
+use std::num::NonZeroU32;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
+use winit::dpi::{PhysicalPosition, PhysicalSize};
+use winit::event::WindowEvent;
+use winit::event_loop::ActiveEventLoop;
+use winit::monitor::MonitorHandle;
+use winit::window::{Fullscreen, Window, WindowId, WindowLevel};
+
+pub struct OverlayWindow {
+    // Field order is drop order: egui and GL objects go before the window.
+    egui: EguiGlow,
+    gl_surface: Surface<WindowSurface>,
+    gl_context: PossiblyCurrentContext,
+    window: Window,
+    monitor_position: PhysicalPosition<i32>,
+    monitor_size: PhysicalSize<u32>,
+    capture: Option<(egui::TextureHandle, [u32; 2])>,
+    state: SelectionState,
+    visible: bool,
+}
+
+impl OverlayWindow {
+    /// Creates the overlay for `monitor`, hidden.
+    pub fn new(event_loop: &ActiveEventLoop, monitor: MonitorHandle) -> Result<Self, String> {
+        // glutin's config picker and egui_glow's painter setup can only report
+        // failure by panicking; turn that into an error instead of a crash.
+        catch_unwind(AssertUnwindSafe(|| Self::create(event_loop, monitor)))
+            .unwrap_or_else(|_| Err("OpenGL setup panicked".into()))
+    }
+
+    fn create(event_loop: &ActiveEventLoop, monitor: MonitorHandle) -> Result<Self, String> {
+        let monitor_position = monitor.position();
+        let monitor_size = monitor.size();
+        let attributes = Window::default_attributes()
+            .with_title("screenxoter")
+            .with_decorations(false)
+            .with_resizable(false)
+            .with_window_level(WindowLevel::AlwaysOnTop)
+            .with_fullscreen(Some(Fullscreen::Borderless(Some(monitor))))
+            .with_visible(false);
+
+        let template = ConfigTemplateBuilder::new()
+            .prefer_hardware_accelerated(None)
+            .with_depth_size(0)
+            .with_stencil_size(0)
+            .with_transparency(false);
+        let (window, gl_config) = DisplayBuilder::new()
+            .with_preference(ApiPreference::FallbackEgl)
+            .with_window_attributes(Some(attributes.clone()))
+            .build(event_loop, template, |mut configs| {
+                configs.next().expect("no OpenGL config available")
+            })
+            .map_err(|e| format!("choosing OpenGL config: {e}"))?;
+        let window = match window {
+            Some(window) => window,
+            None => glutin_winit::finalize_window(event_loop, attributes, &gl_config)
+                .map_err(|e| format!("creating window: {e}"))?,
+        };
+
+        let gl_display = gl_config.display();
+        let raw_handle = window
+            .window_handle()
+            .map_err(|e| format!("window handle: {e}"))?
+            .as_raw();
+        let context_attributes = ContextAttributesBuilder::new().build(Some(raw_handle));
+        let gles_attributes = ContextAttributesBuilder::new()
+            .with_context_api(ContextApi::Gles(None))
+            .build(Some(raw_handle));
+        // SAFETY: the raw window handle belongs to `window`, which outlives the
+        // context (it is dropped after it, see the field order).
+        let context = unsafe {
+            gl_display
+                .create_context(&gl_config, &context_attributes)
+                .or_else(|_| gl_display.create_context(&gl_config, &gles_attributes))
+        }
+        .map_err(|e| format!("creating OpenGL context: {e}"))?;
+
+        let surface_attributes = window
+            .build_surface_attributes(SurfaceAttributesBuilder::<WindowSurface>::new())
+            .map_err(|e| format!("surface attributes: {e}"))?;
+        // SAFETY: same window handle as above; the surface is dropped before the window.
+        let gl_surface =
+            unsafe { gl_display.create_window_surface(&gl_config, &surface_attributes) }
+                .map_err(|e| format!("creating OpenGL surface: {e}"))?;
+        let gl_context = context
+            .make_current(&gl_surface)
+            .map_err(|e| format!("activating OpenGL context: {e}"))?;
+
+        // SAFETY: the loader returns function pointers from the context made
+        // current just above; a name with a NUL byte yields a null pointer.
+        let gl = unsafe {
+            glow::Context::from_loader_function(|name| {
+                CString::new(name)
+                    .map(|name| gl_display.get_proc_address(&name))
+                    .unwrap_or(std::ptr::null())
+            })
+        };
+        let egui = EguiGlow::new(
+            event_loop,
+            Arc::new(gl),
+            None,
+            Some(window.scale_factor() as f32),
+            true,
+        );
+
+        Ok(Self {
+            egui,
+            gl_surface,
+            gl_context,
+            window,
+            monitor_position,
+            monitor_size,
+            capture: None,
+            state: SelectionState::default(),
+            visible: false,
+        })
+    }
+
+    pub fn id(&self) -> WindowId {
+        self.window.id()
+    }
+
+    pub fn window(&self) -> &Window {
+        &self.window
+    }
+
+    pub fn monitor_position(&self) -> PhysicalPosition<i32> {
+        self.monitor_position
+    }
+
+    pub fn monitor_size(&self) -> PhysicalSize<u32> {
+        self.monitor_size
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.visible
+    }
+
+    /// Shows `capture` frozen under the dimmed overlay. The first frame is
+    /// painted before the window becomes visible, so stale content never shows.
+    pub fn show(&mut self, capture: &RgbaImage, focus: bool) {
+        let size = [capture.width(), capture.height()];
+        let image = egui::ColorImage::from_rgba_unmultiplied(
+            [size[0] as usize, size[1] as usize],
+            capture.as_raw(),
+        );
+        let texture =
+            self.egui
+                .egui_ctx
+                .load_texture("capture", image, egui::TextureOptions::NEAREST);
+        self.capture = Some((texture, size));
+        self.state = SelectionState::default();
+        self.redraw();
+        self.window.set_visible(true);
+        self.visible = true;
+        if focus {
+            self.window.focus_window();
+        }
+    }
+
+    /// Hides the window and frees the capture texture.
+    pub fn hide(&mut self) {
+        self.window.set_visible(false);
+        self.visible = false;
+        self.capture = None;
+        self.state = SelectionState::default();
+        // One more (invisible) frame so egui hands the texture free to the GPU.
+        self.redraw();
+    }
+
+    pub fn on_window_event(&mut self, event: &WindowEvent) -> Option<OverlayOutcome> {
+        match event {
+            WindowEvent::Resized(size) => {
+                if let (Some(w), Some(h)) =
+                    (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
+                {
+                    self.gl_surface.resize(&self.gl_context, w, h);
+                }
+                None
+            }
+            WindowEvent::RedrawRequested if self.visible => self.redraw(),
+            _ => {
+                if self.visible && self.egui.on_window_event(&self.window, event).repaint {
+                    self.window.request_redraw();
+                }
+                None
+            }
+        }
+    }
+
+    fn redraw(&mut self) -> Option<OverlayOutcome> {
+        if let Err(e) = self.gl_context.make_current(&self.gl_surface) {
+            log::error!("activating OpenGL context: {e}");
+            return None;
+        }
+        let mut outcome = None;
+        let state = &mut self.state;
+        let capture = &self.capture;
+        self.egui.run(&self.window, |ui| {
+            if let Some((texture, size)) = capture {
+                outcome = overlay_ui(ui, state, texture, *size);
+            }
+        });
+        self.egui.paint(&self.window);
+        if let Err(e) = self.gl_surface.swap_buffers(&self.gl_context) {
+            log::error!("swapping buffers: {e}");
+        }
+        outcome
+    }
+}
+
+impl Drop for OverlayWindow {
+    fn drop(&mut self) {
+        if self.gl_context.make_current(&self.gl_surface).is_ok() {
+            self.egui.destroy();
+        }
+    }
+}
