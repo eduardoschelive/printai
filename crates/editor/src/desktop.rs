@@ -11,10 +11,6 @@ use egui::{Pos2, Rect, Vec2, pos2};
 pub const MIN_SELECTION_PX: f32 = 4.0;
 /// How long the Screen frame takes to slide/resize to another monitor.
 const SLIDE_TIME: f32 = 0.32;
-/// How long a highlight takes to appear the first time.
-const APPEAR_TIME: f32 = 0.2;
-/// It appears at this fraction of its size, then settles to full size.
-const APPEAR_SCALE: f32 = 0.94;
 /// How long a monitor takes to light up or dim down.
 const LIT_TIME: f32 = 0.22;
 
@@ -234,9 +230,9 @@ impl Desktop {
     }
 
     /// What to keep undimmed now, animating between targets. In Screen mode
-    /// this is a frame that first appears slightly smaller and settles, then
-    /// slides and resizes from monitor to monitor; while it travels, the
-    /// monitors cross-fade between lit and dimmed (see `lit`).
+    /// this is a frame that appears in place, then slides and resizes from
+    /// monitor to monitor; while it travels, the monitors cross-fade between
+    /// lit and dimmed (see `lit`).
     pub fn highlight(&mut self, now: f64) -> Option<Rect> {
         let screen_target = self
             .selected
@@ -261,13 +257,8 @@ impl Desktop {
             return None;
         };
         match self.highlight.as_mut() {
-            None if self.mode == CaptureMode::Area => self.highlight = Some(Tween::new(target)),
-            None => {
-                let start = Rect::from_center_size(target.center(), target.size() * APPEAR_SCALE);
-                let mut tween = Tween::new(start);
-                tween.set(target, now, APPEAR_TIME);
-                self.highlight = Some(tween.with_easing(ease_in_out_cubic));
-            }
+            // Appears in place (the monitor's lit fade shows it); only moves slide.
+            None => self.highlight = Some(Tween::new(target).with_easing(ease_in_out_cubic)),
             Some(tween) if self.mode == CaptureMode::Area => tween.snap(target),
             Some(tween) => tween.set(target, now, SLIDE_TIME),
         }
@@ -490,12 +481,9 @@ mod tests {
     }
 
     #[test]
-    fn screen_highlight_first_appears_slightly_smaller_then_settles() {
+    fn screen_highlight_appears_in_place_without_scaling() {
         let mut d = Desktop::new(monitors(), CaptureMode::Screen, Some(pos2(100., 100.)));
-        let first = d.highlight(0.0).unwrap();
-        assert!((first.width() - 3440.0 * 0.94).abs() < 1.0);
-        assert_eq!(first.center(), monitors()[0].center());
-        assert_eq!(d.highlight(10.0).unwrap(), monitors()[0]);
+        assert_eq!(d.highlight(0.0).unwrap(), monitors()[0]);
     }
 
     #[test]

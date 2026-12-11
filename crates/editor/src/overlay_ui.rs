@@ -315,6 +315,8 @@ struct Input {
     released: bool,
     pos: Option<Pos2>,
     hover: Option<Pos2>,
+    /// The pointer actually moved (`Some(p)`) or left (`None`) this frame.
+    pointer_event: Option<Option<Pos2>>,
 }
 
 fn read_input(ctx: &egui::Context) -> Input {
@@ -330,6 +332,11 @@ fn read_input(ctx: &egui::Context) -> Input {
         released: i.pointer.button_released(PointerButton::Primary),
         pos: i.pointer.latest_pos(),
         hover: i.pointer.hover_pos(),
+        pointer_event: i.events.iter().rev().find_map(|e| match e {
+            egui::Event::PointerMoved(p) => Some(Some(*p)),
+            egui::Event::PointerGone => Some(None),
+            _ => None,
+        }),
     })
 }
 
@@ -363,12 +370,12 @@ fn handle_input(
         return Some(OverlayOutcome::Copy(rect));
     }
 
-    // Pointer position, in global pixels. While a drag started here, this
-    // window keeps getting the pointer even past its monitor's edge.
-    if input.hover.is_some() || state.dragging_here {
-        desk.pointer_moved(view.monitor, input.pos.map(|p| map.to_global(p)));
-    } else {
-        desk.pointer_moved(view.monitor, None);
+    // Pointer position, in global pixels, only from real movement: a window
+    // that merely keeps drawing must not re-claim a pointer that has moved to
+    // another monitor. While a drag started here, this window keeps getting
+    // the pointer even past its monitor's edge.
+    if let Some(update) = input.pointer_event {
+        desk.pointer_moved(view.monitor, update.map(|p| map.to_global(p)));
     }
 
     let bar = toolbar_here(desk, map, view);
@@ -1159,6 +1166,19 @@ mod tests {
         let c = mode_bar(screen())[0].1.center();
         drag(&mut h, (c.x, c.y), (90., 90.));
         assert_eq!(h.desk.confirm(), None);
+    }
+
+    #[test]
+    fn a_window_does_not_pull_the_pointer_back_without_new_movement() {
+        // The pointer was over monitor 1, then moved to monitor 0. Monitor
+        // 1's window still thinks the pointer is inside (no leave event yet)
+        // and keeps drawing frames; it must not claim the pointer again.
+        let mut h = Harness::on(1, CaptureMode::Screen);
+        h.frame(vec![moved(50., 50.)]);
+        h.desk.pointer_moved(0, Some(pos2(100., 100.)));
+        h.frame(vec![]);
+        h.frame(vec![]);
+        assert_eq!(h.desk.highlight(99.0), Some(monitors()[0]));
     }
 
     #[test]
