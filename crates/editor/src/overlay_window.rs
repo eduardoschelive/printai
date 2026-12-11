@@ -2,7 +2,7 @@
 //! OpenGL context and egui instance. Created hidden at startup; `show` only
 //! uploads the capture and makes it visible, so PrintScreen responds at once.
 
-use crate::overlay_ui::{OverlayOutcome, SelectionState, overlay_ui};
+use crate::overlay_ui::{CaptureMode, OverlayOutcome, SelectionState, overlay_ui};
 use egui_glow::EguiGlow;
 use glutin::config::ConfigTemplateBuilder;
 use glutin::context::{
@@ -48,6 +48,7 @@ pub struct OverlayWindow {
     monitor_size: PhysicalSize<u32>,
     capture: Option<(egui::TextureHandle, [u32; 2])>,
     state: SelectionState,
+    mode: CaptureMode,
     visible: bool,
 }
 
@@ -145,6 +146,7 @@ impl OverlayWindow {
             monitor_size,
             capture: None,
             state: SelectionState::default(),
+            mode: CaptureMode::default(),
             visible: false,
         })
     }
@@ -171,14 +173,24 @@ impl OverlayWindow {
 
     /// Shows `capture` frozen under the dimmed overlay. The first frame is
     /// painted before the window becomes visible, so stale content never shows.
-    pub fn show(&mut self, capture: &RgbaImage, focus: bool) {
+    pub fn show(&mut self, capture: &RgbaImage, focus: bool, mode: CaptureMode) {
         self.set_capture(capture);
+        self.mode = mode;
         self.state = SelectionState::default();
         self.redraw();
         self.window.set_visible(true);
         self.visible = true;
         if focus {
             self.window.focus_window();
+        }
+    }
+
+    /// Switches the capture mode, dropping any selection in progress.
+    pub fn set_mode(&mut self, mode: CaptureMode) {
+        self.mode = mode;
+        self.state = SelectionState::default();
+        if self.visible {
+            self.window.request_redraw();
         }
     }
 
@@ -252,10 +264,11 @@ impl OverlayWindow {
         let state = &mut self.state;
         let capture = &self.capture;
         let window = self.window.inner_size();
+        let mode = self.mode;
         self.egui.run(&self.window, |ui| {
             if let Some((texture, size)) = capture {
                 let view = [size[0].min(window.width), size[1].min(window.height)];
-                outcome = overlay_ui(ui, state, texture, *size, view);
+                outcome = overlay_ui(ui, state, texture, *size, view, mode);
             }
         });
         self.egui.paint(&self.window);

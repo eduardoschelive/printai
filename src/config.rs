@@ -1,5 +1,6 @@
 //! Plain-text settings: `key = value` lines in `config.txt`.
 
+use screenxoter_editor::overlay_ui::CaptureMode;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -7,6 +8,8 @@ pub struct Config {
     pub save_to_file: bool,
     /// The user said no to turning off Snipping Tool's PrintScreen option.
     pub snipping_prompt_dismissed: bool,
+    /// The last capture mode used; the overlay opens in it.
+    pub capture_mode: CaptureMode,
 }
 
 /// Parses `key = value` lines. Blank lines, `#` comments, unknown keys and
@@ -20,12 +23,23 @@ pub fn parse(text: &str) -> Config {
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
-        let Ok(on) = value.trim().parse() else {
-            continue;
-        };
+        let value = value.trim();
         match key.trim() {
-            "save_to_file" => config.save_to_file = on,
-            "snipping_prompt_dismissed" => config.snipping_prompt_dismissed = on,
+            "save_to_file" => {
+                if let Ok(on) = value.parse() {
+                    config.save_to_file = on;
+                }
+            }
+            "snipping_prompt_dismissed" => {
+                if let Ok(on) = value.parse() {
+                    config.snipping_prompt_dismissed = on;
+                }
+            }
+            "capture_mode" => {
+                if let Some(mode) = CaptureMode::from_key(value) {
+                    config.capture_mode = mode;
+                }
+            }
             _ => {}
         }
     }
@@ -34,8 +48,10 @@ pub fn parse(text: &str) -> Config {
 
 pub fn render(config: &Config) -> String {
     format!(
-        "save_to_file = {}\nsnipping_prompt_dismissed = {}\n",
-        config.save_to_file, config.snipping_prompt_dismissed
+        "save_to_file = {}\nsnipping_prompt_dismissed = {}\ncapture_mode = {}\n",
+        config.save_to_file,
+        config.snipping_prompt_dismissed,
+        config.capture_mode.key()
     )
 }
 
@@ -73,10 +89,23 @@ mod tests {
     }
 
     #[test]
+    fn parse_capture_mode() {
+        assert_eq!(
+            parse("capture_mode = all_screens").capture_mode,
+            CaptureMode::AllScreens
+        );
+        assert_eq!(
+            parse("capture_mode = bogus").capture_mode,
+            CaptureMode::Area
+        );
+    }
+
+    #[test]
     fn render_roundtrips_every_field() {
         let config = Config {
             save_to_file: true,
             snipping_prompt_dismissed: true,
+            capture_mode: CaptureMode::Screen,
         };
         assert_eq!(parse(&render(&config)), config);
     }

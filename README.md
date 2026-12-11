@@ -2,11 +2,18 @@
 
 A screenshot tool for Windows that lives in the system tray.
 
-Press **PrintScreen**: the screen freezes under a dimmed overlay. Drag to select an area; when you release, a toolbar appears under the selection.
+Press **PrintScreen**: the screen freezes under a dimmed overlay. Pick a mode in the bar at the top (or press **1**, **2**, **3**); the last mode used is remembered.
+
+| Mode | How to select |
+|---|---|
+| **Area** | Drag a rectangle. Drag again to replace it. |
+| **Screen** | Click a monitor to capture all of it. |
+| **All screens** | Click to capture every monitor in one image, laid out as they are arranged; gaps between monitors are transparent. |
+
+After selecting, a toolbar appears:
 
 - **✓ or Enter** copies the selection to the clipboard.
 - **✕, Esc, or right click** cancels.
-- **Drag again** to replace the selection.
 - **PrintScreen again** while the overlay is open refreshes the frozen image and keeps your selection.
 
 - **Left click on the tray icon** does the same as PrintScreen.

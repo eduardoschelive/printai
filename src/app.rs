@@ -4,8 +4,9 @@
 use crate::config::{self, Config};
 use crate::platform::{self, capture, clipboard, save, snipping, tray};
 use image::RgbaImage;
+use screenxoter_editor::compose::compose_all;
 use screenxoter_editor::geometry::PxRect;
-use screenxoter_editor::overlay_ui::OverlayOutcome;
+use screenxoter_editor::overlay_ui::{CaptureMode, OverlayOutcome};
 use screenxoter_editor::overlay_window::{OverlayWindow, overlay_window_size};
 use screenxoter_editor::session::Session;
 use std::path::PathBuf;
@@ -228,7 +229,7 @@ impl App {
             let focus = cursor.is_some_and(|(x, y)| {
                 x >= p.x && y >= p.y && x < p.x + s.width as i32 && y < p.y + s.height as i32
             });
-            overlay.show(image, focus);
+            overlay.show(image, focus, self.config.capture_mode);
         }
 
         if session.iter().all(Option::is_none) {
@@ -273,6 +274,38 @@ impl App {
         self.session.take()
     }
 
+    /// Applies a capture mode to every overlay and remembers it.
+    fn set_mode(&mut self, mode: CaptureMode) {
+        for overlay in &mut self.overlays {
+            overlay.set_mode(mode);
+        }
+        if self.config.capture_mode != mode {
+            self.config.capture_mode = mode;
+            self.store_config();
+        }
+    }
+
+    /// Copies every monitor in one image, laid out as the monitors are.
+    fn finish_all(&mut self) {
+        let positions: Vec<(i32, i32)> = self
+            .overlays
+            .iter()
+            .map(|o| (o.monitor_position().x, o.monitor_position().y))
+            .collect();
+        let Some(captures) = self.close_selection() else {
+            return;
+        };
+        let parts: Vec<((i32, i32), RgbaImage)> = positions
+            .into_iter()
+            .zip(captures)
+            .filter_map(|(pos, capture)| capture.map(|c| (pos, c)))
+            .collect();
+        self.spawn_export(move || {
+            let refs: Vec<((i32, i32), &RgbaImage)> = parts.iter().map(|(p, c)| (*p, c)).collect();
+            compose_all(&refs)
+        });
+    }
+
     fn finish(&mut self, index: usize, rect: PxRect) {
         let capture = self
             .close_selection()
@@ -281,10 +314,19 @@ impl App {
             log::error!("selection finished on a monitor without a capture");
             return;
         };
+        self.spawn_export(move || Some(Session::new(capture).export(rect)));
+    }
+
+    /// Builds the image on a worker thread, then copies and maybe saves it.
+    fn spawn_export(&self, build: impl FnOnce() -> Option<RgbaImage> + Send + 'static) {
         let save_dir = self.config.save_to_file.then(save::default_dir).flatten();
-        let spawned = std::thread::Builder::new()
-            .name("export".into())
-            .spawn(move || export(capture, rect, save_dir));
+        let spawned =
+            std::thread::Builder::new()
+                .name("export".into())
+                .spawn(move || match build() {
+                    Some(image) => export(&image, save_dir),
+                    None => log::error!("nothing to export"),
+                });
         if let Err(e) = spawned {
             log::error!("starting export thread: {e}");
         }
@@ -350,13 +392,12 @@ impl App {
 }
 
 /// Runs on a worker thread after the overlay is hidden.
-fn export(capture: RgbaImage, rect: PxRect, save_dir: Option<PathBuf>) {
-    let image = Session::new(capture).export(rect);
-    if let Err(e) = clipboard::copy_image(&image) {
+fn export(image: &RgbaImage, save_dir: Option<PathBuf>) {
+    if let Err(e) = clipboard::copy_image(image) {
         log::error!("{e}");
     }
     if let Some(dir) = save_dir {
-        match save::save_png(&image, &dir, chrono::Local::now().naive_local()) {
+        match save::save_png(image, &dir, chrono::Local::now().naive_local()) {
             Ok(path) => log::info!("saved {}", path.display()),
             Err(e) => log::error!("saving screenshot to {}: {e}", dir.display()),
         }
@@ -415,6 +456,8 @@ impl ApplicationHandler<AppEvent> for App {
         }
         match self.overlays[index].on_window_event(&event) {
             Some(OverlayOutcome::Selected(rect)) => self.finish(index, rect),
+            Some(OverlayOutcome::SelectedAll) => self.finish_all(),
+            Some(OverlayOutcome::ModeChanged(mode)) => self.set_mode(mode),
             Some(OverlayOutcome::Cancelled) => {
                 self.close_selection();
             }
