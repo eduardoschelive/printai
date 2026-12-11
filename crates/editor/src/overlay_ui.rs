@@ -96,6 +96,9 @@ impl SelectionState {
 
 /// Draws one overlay frame and reports when the user confirmed or cancelled.
 ///
+/// The window shows the top-left `view_px` pixels of the `image_size` capture
+/// at 1:1 (the window may be slightly smaller than the monitor).
+///
 /// Left drag selects; on release the selection stays, with confirm/cancel
 /// buttons. Confirm or Enter returns `Selected` (capture pixels); cancel, Esc
 /// or right click returns `Cancelled`. Dragging again replaces the selection;
@@ -105,6 +108,7 @@ pub fn overlay_ui(
     state: &mut SelectionState,
     background: &TextureHandle,
     image_size: [u32; 2],
+    view_px: [u32; 2],
 ) -> Option<OverlayOutcome> {
     let screen = ui.ctx().content_rect();
     let (escape, enter, right_click, pressed, released, pos) = ui.ctx().input(|i| {
@@ -138,7 +142,9 @@ pub fn overlay_ui(
         state.drag_now = pos;
     }
 
-    let to_px = |p: Pos2| points_to_image_px((p - screen.min).to_pos2(), screen.size(), image_size);
+    // The window shows the top-left `view_px` of the capture at 1:1, so points
+    // map through the view; the selection may still extend to the full image.
+    let to_px = |p: Pos2| points_to_image_px((p - screen.min).to_pos2(), screen.size(), view_px);
     let dragging = match (state.drag_start, state.drag_now) {
         (Some(a), Some(b)) => Some((
             Rect::from_two_pos(a, b),
@@ -182,7 +188,14 @@ pub fn overlay_ui(
     });
 
     let painter = ui.painter();
-    paint_selection(painter, screen, background, shown);
+    let uv = Rect::from_min_max(
+        pos2(0.0, 0.0),
+        pos2(
+            view_px[0] as f32 / image_size[0] as f32,
+            view_px[1] as f32 / image_size[1] as f32,
+        ),
+    );
+    paint_selection(painter, screen, background, uv, shown);
     if let Some(bar) = bar {
         paint_toolbar(painter, bar, hovered);
     }
@@ -201,9 +214,9 @@ fn paint_selection(
     painter: &egui::Painter,
     screen: Rect,
     background: &TextureHandle,
+    uv: Rect,
     selection: Option<(Rect, Option<PxRect>)>,
 ) {
-    let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
     painter.image(background.id(), screen, uv, Color32::WHITE);
 
     let Some((sel, px)) = selection else {
@@ -292,10 +305,18 @@ mod tests {
         ctx: egui::Context,
         texture: egui::TextureHandle,
         state: SelectionState,
+        screen: egui::Vec2,
+        view: [u32; 2],
     }
 
     impl Harness {
         fn new() -> Self {
+            Self::with_view(vec2(100., 100.), IMAGE)
+        }
+
+        /// A window of `screen` points showing the top-left `view` pixels of
+        /// the capture.
+        fn with_view(screen: egui::Vec2, view: [u32; 2]) -> Self {
             let ctx = egui::Context::default();
             let texture = ctx.load_texture(
                 "capture",
@@ -306,19 +327,21 @@ mod tests {
                 ctx,
                 texture,
                 state: SelectionState::default(),
+                screen,
+                view,
             }
         }
 
         fn frame(&mut self, events: Vec<Event>) -> Option<OverlayOutcome> {
             let input = RawInput {
-                screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(100., 100.))),
+                screen_rect: Some(Rect::from_min_size(pos2(0., 0.), self.screen)),
                 events,
                 ..Default::default()
             };
             let mut outcome = None;
             self.ctx
                 .run_ui(input, |ui| {
-                    outcome = overlay_ui(ui, &mut self.state, &self.texture, IMAGE);
+                    outcome = overlay_ui(ui, &mut self.state, &self.texture, IMAGE, self.view);
                 })
                 .drop_without_applying_deltas();
             outcome
@@ -385,6 +408,38 @@ mod tests {
 
     fn selection_points() -> Rect {
         Rect::from_min_max(pos2(10., 10.), pos2(50., 40.))
+    }
+
+    fn drag(h: &mut Harness, from: (f32, f32), to: (f32, f32)) {
+        h.frame(vec![
+            moved(from.0, from.1),
+            button(from.0, from.1, PointerButton::Primary, true),
+        ]);
+        h.frame(vec![moved(to.0, to.1)]);
+        h.frame(vec![button(to.0, to.1, PointerButton::Primary, false)]);
+    }
+
+    #[test]
+    fn window_one_row_short_still_maps_one_to_one() {
+        // 200x200 capture, window shows the top 200x198 px in 100x99 points.
+        let mut h = Harness::with_view(vec2(100., 99.), [200, 198]);
+        drag(&mut h, (10., 10.), (50., 40.));
+        assert_eq!(h.state.selected(), Some(SELECTED));
+    }
+
+    #[test]
+    fn dragging_past_the_bottom_edge_reaches_the_last_row() {
+        let mut h = Harness::with_view(vec2(100., 99.), [200, 198]);
+        drag(&mut h, (10., 90.), (50., 150.));
+        assert_eq!(
+            h.state.selected(),
+            Some(PxRect {
+                x: 20,
+                y: 180,
+                w: 80,
+                h: 20
+            })
+        );
     }
 
     #[test]

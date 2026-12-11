@@ -22,7 +22,21 @@ use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::WindowEvent;
 use winit::event_loop::ActiveEventLoop;
 use winit::monitor::MonitorHandle;
-use winit::window::{Fullscreen, Window, WindowId, WindowLevel};
+use winit::window::{Window, WindowId, WindowLevel};
+
+/// Overlay windows are this many pixels shorter than their monitor. A GPU
+/// window that exactly covers a monitor is treated as a fullscreen game by
+/// GPU overlays (the NVIDIA "Alt+Z" popup), so the overlay is never exactly
+/// fullscreen; the capture is still shown at 1:1.
+pub const WINDOW_HEIGHT_INSET_PX: u32 = 1;
+
+/// The overlay window size for a monitor of `monitor` physical pixels.
+pub fn overlay_window_size(monitor: PhysicalSize<u32>) -> PhysicalSize<u32> {
+    PhysicalSize::new(
+        monitor.width,
+        monitor.height.saturating_sub(WINDOW_HEIGHT_INSET_PX).max(1),
+    )
+}
 
 pub struct OverlayWindow {
     // Field order is drop order: egui and GL objects go before the window.
@@ -54,7 +68,8 @@ impl OverlayWindow {
             .with_decorations(false)
             .with_resizable(false)
             .with_window_level(WindowLevel::AlwaysOnTop)
-            .with_fullscreen(Some(Fullscreen::Borderless(Some(monitor))))
+            .with_position(monitor_position)
+            .with_inner_size(overlay_window_size(monitor_size))
             .with_visible(false);
 
         let template = ConfigTemplateBuilder::new()
@@ -206,6 +221,18 @@ impl OverlayWindow {
                 }
                 None
             }
+            WindowEvent::ScaleFactorChanged {
+                inner_size_writer, ..
+            } => {
+                // Keep covering the monitor pixel for pixel; Windows would
+                // otherwise rescale the window when it lands on a monitor with
+                // a different DPI.
+                let mut writer = inner_size_writer.clone();
+                if let Err(e) = writer.request_inner_size(overlay_window_size(self.monitor_size)) {
+                    log::warn!("keeping overlay size on DPI change: {e}");
+                }
+                None
+            }
             WindowEvent::RedrawRequested if self.visible => self.redraw(),
             _ => {
                 if self.visible && self.egui.on_window_event(&self.window, event).repaint {
@@ -224,9 +251,11 @@ impl OverlayWindow {
         let mut outcome = None;
         let state = &mut self.state;
         let capture = &self.capture;
+        let window = self.window.inner_size();
         self.egui.run(&self.window, |ui| {
             if let Some((texture, size)) = capture {
-                outcome = overlay_ui(ui, state, texture, *size);
+                let view = [size[0].min(window.width), size[1].min(window.height)];
+                outcome = overlay_ui(ui, state, texture, *size, view);
             }
         });
         self.egui.paint(&self.window);

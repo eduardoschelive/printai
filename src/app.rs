@@ -6,13 +6,14 @@ use crate::platform::{self, capture, clipboard, save, tray};
 use image::RgbaImage;
 use screenxoter_editor::geometry::PxRect;
 use screenxoter_editor::overlay_ui::OverlayOutcome;
-use screenxoter_editor::overlay_window::OverlayWindow;
+use screenxoter_editor::overlay_window::{OverlayWindow, overlay_window_size};
 use screenxoter_editor::session::Session;
 use std::path::PathBuf;
 use std::time::Instant;
 use tray_icon::TrayIconEvent;
 use tray_icon::menu::MenuEvent;
 use winit::application::ApplicationHandler;
+use winit::dpi::PhysicalSize;
 use winit::event::WindowEvent;
 use winit::event_loop::ActiveEventLoop;
 use winit::window::WindowId;
@@ -34,6 +35,18 @@ pub fn monitors_changed(current: &[MonitorKey], overlays: &[MonitorKey]) -> bool
     a != b
 }
 
+/// Where overlay windows should be for these monitors (slightly shorter than
+/// the monitor, see `WINDOW_HEIGHT_INSET_PX`).
+pub fn expected_window_keys(monitors: &[MonitorKey]) -> Vec<MonitorKey> {
+    monitors
+        .iter()
+        .map(|&(x, y, w, h)| {
+            let size = overlay_window_size(PhysicalSize::new(w, h));
+            (x, y, size.width, size.height)
+        })
+        .collect()
+}
+
 /// True when the overlays no longer fit the monitors: either the monitor set
 /// changed, or Windows moved/resized a hidden overlay window (e.g. after a
 /// monitor slept or a dock reconnected) while the monitor set stayed the same.
@@ -42,7 +55,8 @@ pub fn overlays_stale(
     overlay_monitors: &[MonitorKey],
     overlay_windows: &[MonitorKey],
 ) -> bool {
-    monitors_changed(current, overlay_monitors) || monitors_changed(current, overlay_windows)
+    monitors_changed(current, overlay_monitors)
+        || monitors_changed(&expected_window_keys(current), overlay_windows)
 }
 
 /// Gives each overlay (by monitor position) its capture: exact position
@@ -386,15 +400,24 @@ mod tests {
     }
 
     #[test]
+    fn overlay_windows_are_one_row_shorter_than_monitors() {
+        assert_eq!(
+            expected_window_keys(&[(0, 0, 3440, 1440), (-1920, 357, 1920, 1080)]),
+            vec![(0, 0, 3440, 1439), (-1920, 357, 1920, 1079)]
+        );
+    }
+
+    #[test]
     fn overlays_fresh_when_monitors_and_windows_match() {
         let m = [(0, 0, 3440, 1440), (-1920, 357, 1920, 1080)];
-        assert!(!overlays_stale(&m, &m, &m));
+        let w = [(0, 0, 3440, 1439), (-1920, 357, 1920, 1079)];
+        assert!(!overlays_stale(&m, &m, &w));
     }
 
     #[test]
     fn overlays_stale_when_windows_moved_but_monitors_did_not() {
         let m = [(0, 0, 3440, 1440), (-1920, 357, 1920, 1080)];
-        let moved = [(0, 0, 3440, 1440), (0, 0, 1920, 1080)];
+        let moved = [(0, 0, 3440, 1439), (0, 0, 1920, 1079)];
         assert!(overlays_stale(&m, &m, &moved));
     }
 

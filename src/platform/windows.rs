@@ -180,9 +180,11 @@ pub fn cursor_position() -> Option<(i32, i32)> {
 /// captures, so pressing PrintScreen with the overlay open captures the
 /// desktop underneath instead of the overlay itself.
 pub fn tweak_overlay(window: &winit::window::Window) {
+    use windows::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
     use windows::Win32::UI::WindowsAndMessaging::{
         SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
     };
+    use windows::core::BOOL;
     use winit::platform::windows::WindowExtWindows;
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
@@ -197,5 +199,20 @@ pub fn tweak_overlay(window: &winit::window::Window) {
     // SAFETY: `hwnd` is the live top-level window owned by `window`.
     if let Err(e) = unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) } {
         log::warn!("excluding overlay from capture: {e}");
+    }
+    // Open and close instantly: no DWM fade/zoom when shown or hidden.
+    let disabled = BOOL::from(true);
+    // SAFETY: `hwnd` is live; the attribute takes a BOOL and we pass a pointer
+    // to one with its exact size.
+    let result = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            (&raw const disabled).cast(),
+            std::mem::size_of::<BOOL>() as u32,
+        )
+    };
+    if let Err(e) = result {
+        log::warn!("disabling overlay animations: {e}");
     }
 }
