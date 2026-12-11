@@ -6,7 +6,6 @@ use crate::platform::{self, capture, clipboard, save, snipping, tray};
 use image::RgbaImage;
 use screenxoter_editor::compose::crop_desktop;
 use screenxoter_editor::desktop::{DeskRect, Desktop};
-use screenxoter_editor::geometry::PxRect;
 use screenxoter_editor::overlay_ui::{CaptureMode, OverlayOutcome};
 use screenxoter_editor::overlay_window::{OverlayWindow, overlay_window_size};
 use screenxoter_editor::session::Session;
@@ -325,16 +324,11 @@ impl App {
             .zip(captures)
             .filter_map(|(pos, capture)| capture.map(|c| (pos, c)))
             .collect();
+        let annotations = Vec::new();
         self.spawn_export(move || {
             let refs: Vec<((i32, i32), &RgbaImage)> = parts.iter().map(|(p, c)| (*p, c)).collect();
             let image = crop_desktop(&refs, rect);
-            let whole = PxRect {
-                x: 0,
-                y: 0,
-                w: image.width(),
-                h: image.height(),
-            };
-            Some(Session::new(image).export(whole))
+            Some(Session::new(image, (rect.x, rect.y), annotations).export())
         });
     }
 

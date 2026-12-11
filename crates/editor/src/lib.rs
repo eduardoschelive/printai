@@ -9,4 +9,5 @@ pub mod desktop;
 pub mod geometry;
 pub mod overlay_ui;
 pub mod overlay_window;
+pub mod render;
 pub mod session;
