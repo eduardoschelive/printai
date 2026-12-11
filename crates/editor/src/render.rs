@@ -85,11 +85,13 @@ fn draw(pixmap: &mut PixmapMut, annotation: &Annotation, (ox, oy): (f32, f32)) {
             let end = arrow_shaft_end(*a, *b, annotation.style.width);
             path.move_to(local(*a).0, local(*a).1);
             path.line_to(local(end).0, local(end).1);
-            if let Some([tip, left, right]) = arrow_head(*a, *b, annotation.style.width) {
+            if let Some(head_points) = arrow_head(*a, *b, annotation.style.width) {
                 let mut head = PathBuilder::new();
-                head.move_to(local(tip).0, local(tip).1);
-                head.line_to(local(left).0, local(left).1);
-                head.line_to(local(right).0, local(right).1);
+                let [first, rest @ ..] = head_points.map(local);
+                head.move_to(first.0, first.1);
+                for (x, y) in rest {
+                    head.line_to(x, y);
+                }
                 head.close();
                 if let Some(head) = head.finish() {
                     pixmap.fill_path(
@@ -231,10 +233,11 @@ mod tests {
         let mut img = white(100, 100);
         let arrow = red(Shape::Arrow(pos2(10., 50.), pos2(90., 50.)));
         render_annotations(&mut img, (0, 0), [&arrow]);
-        // The head is 16 px long and 8 px wide each side at its base (x 74);
-        // at x 80 it spans y 45..55, while the 4 px shaft spans y 48..52, so
-        // only the filled head covers (80, 53).
-        assert_eq!(img.get_pixel(80, 53).0, RED);
+        // Width 4: the head is 20 px long (tip x 90), 7.2 px each side at its
+        // base, and the shaft stops at its notch (x ~74). At x 82..83 the head
+        // spans y ~47.1..52.9, so pixel (82, 51) is fully inside the head and
+        // past the shaft.
+        assert_eq!(img.get_pixel(82, 51).0, RED);
         assert_eq!(img.get_pixel(40, 50).0, RED);
     }
 

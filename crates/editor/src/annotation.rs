@@ -47,7 +47,7 @@ pub struct Style {
 impl Default for Style {
     fn default() -> Self {
         Self {
-            color: PALETTE[1],
+            color: PALETTE[0],
             width: WIDTHS[1],
         }
     }
@@ -300,26 +300,35 @@ pub fn text_size(width: f32) -> f32 {
     }
 }
 
-/// The filled triangle at the tip `b` of an arrow from `a`: tip, left, right.
-/// `None` when the arrow has no length.
-pub fn arrow_head(a: Pos2, b: Pos2, width: f32) -> Option<[Pos2; 3]> {
+/// How wide the head is on each side of the shaft, relative to its length
+/// (about a 20° half-angle at the tip).
+const HEAD_SPREAD: f32 = 0.36;
+/// Where the swept-back notch sits, from the tip, relative to the length.
+const HEAD_NOTCH: f32 = 0.78;
+
+/// The arrow head at the tip `b` of an arrow from `a`: tip, left wing,
+/// notch (on the shaft), right wing. A slim, swept-back shape. `None` when
+/// the arrow has no length.
+pub fn arrow_head(a: Pos2, b: Pos2, width: f32) -> Option<[Pos2; 4]> {
     let dir = (b - a).normalized();
     if !dir.is_finite() || a.distance(b) < f32::EPSILON {
         return None;
     }
     let length = head_length(width);
     let base = b - dir * length;
-    let side = dir.rot90() * length * 0.5;
-    Some([b, base + side, base - side])
+    let side = dir.rot90() * length * HEAD_SPREAD;
+    let notch = b - dir * length * HEAD_NOTCH;
+    Some([b, base + side, notch, base - side])
 }
 
-/// Where an arrow's shaft ends so its stroke doesn't poke past the tip.
+/// Where an arrow's shaft ends (at the head's notch) so its stroke doesn't
+/// poke past the slim tip.
 pub fn arrow_shaft_end(a: Pos2, b: Pos2, width: f32) -> Pos2 {
     let dir = (b - a).normalized();
     if !dir.is_finite() {
         return b;
     }
-    let back = (head_length(width) * 0.6).min(a.distance(b));
+    let back = (head_length(width) * HEAD_NOTCH).min(a.distance(b));
     b - dir * back
 }
 
@@ -341,8 +350,8 @@ mod tests {
     }
 
     #[test]
-    fn default_style_is_medium_red() {
-        assert_eq!(Style::default().color, PALETTE[1]);
+    fn default_style_is_medium_purple() {
+        assert_eq!(Style::default().color, PALETTE[0]);
         assert_eq!(Style::default().width, WIDTHS[1]);
     }
 
@@ -434,21 +443,29 @@ mod tests {
 
     #[test]
     fn arrow_heads_point_at_the_end_and_scale_with_width() {
-        let [tip, left, right] = arrow_head(pos2(0., 0.), pos2(100., 0.), 6.0).unwrap();
+        let [tip, left, notch, right] = arrow_head(pos2(0., 0.), pos2(100., 0.), 6.0).unwrap();
         assert_eq!(tip, pos2(100., 0.));
         assert!(left.x < 100. && right.x < 100.);
         assert!((left.y + right.y).abs() < 1e-4); // symmetric around the shaft
+        assert!(notch.y.abs() < 1e-4 && notch.x > left.x && notch.x < tip.x);
         let thin = arrow_head(pos2(0., 0.), pos2(100., 0.), 2.0).unwrap();
         let thick = arrow_head(pos2(0., 0.), pos2(100., 0.), 12.0).unwrap();
-        assert!(thick[1].distance(thick[2]) > thin[1].distance(thin[2]));
+        assert!(thick[1].distance(thick[3]) > thin[1].distance(thin[3]));
         assert!(arrow_head(pos2(5., 5.), pos2(5., 5.), 6.0).is_none());
     }
 
     #[test]
+    fn arrow_heads_are_pointy() {
+        let [tip, left, _, _] = arrow_head(pos2(0., 0.), pos2(100., 0.), 6.0).unwrap();
+        let half_angle = (left.y.abs() / (tip.x - left.x)).atan().to_degrees();
+        assert!(half_angle < 22.0, "half angle {half_angle}");
+    }
+
+    #[test]
     fn arrow_heads_are_at_least_18_px_and_five_times_the_width() {
-        let [tip, left, _] = arrow_head(pos2(0., 0.), pos2(100., 0.), 2.0).unwrap();
+        let [tip, left, _, _] = arrow_head(pos2(0., 0.), pos2(100., 0.), 2.0).unwrap();
         assert!((tip.x - left.x - 18.0).abs() < 1e-3);
-        let [tip, left, _] = arrow_head(pos2(0., 0.), pos2(200., 0.), 10.0).unwrap();
+        let [tip, left, _, _] = arrow_head(pos2(0., 0.), pos2(200., 0.), 10.0).unwrap();
         assert!((tip.x - left.x - 50.0).abs() < 1e-3);
     }
 
