@@ -46,6 +46,26 @@ pub struct Style {
     pub width: f32,
 }
 
+impl Style {
+    /// A style from plain values (e.g. from the config file); a width that
+    /// isn't a sensible stroke falls back to medium.
+    pub fn from_parts(rgb: [u8; 3], width: f32) -> Self {
+        let width = if width.is_finite() && (0.5..=100.0).contains(&width) {
+            width
+        } else {
+            WIDTHS[1]
+        };
+        Self {
+            color: Color32::from_rgb(rgb[0], rgb[1], rgb[2]),
+            width,
+        }
+    }
+
+    pub fn rgb(&self) -> [u8; 3] {
+        [self.color.r(), self.color.g(), self.color.b()]
+    }
+}
+
 impl Default for Style {
     fn default() -> Self {
         Self {
@@ -460,6 +480,20 @@ mod tests {
     fn default_style_is_medium_purple() {
         assert_eq!(Style::default().color, PALETTE[0]);
         assert_eq!(Style::default().width, WIDTHS[1]);
+    }
+
+    #[test]
+    fn styles_round_trip_through_plain_values() {
+        let style = Style::from_parts([34, 197, 94], WIDTHS[2]);
+        assert_eq!(style.color, PALETTE[4]);
+        assert_eq!((style.rgb(), style.width), ([34, 197, 94], WIDTHS[2]));
+    }
+
+    #[test]
+    fn unusable_widths_fall_back_to_medium() {
+        assert_eq!(Style::from_parts([1, 2, 3], 0.0).width, WIDTHS[1]);
+        assert_eq!(Style::from_parts([1, 2, 3], f32::NAN).width, WIDTHS[1]);
+        assert_eq!(Style::from_parts([1, 2, 3], 500.0).width, WIDTHS[1]);
     }
 
     #[test]

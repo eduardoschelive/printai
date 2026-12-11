@@ -4,6 +4,7 @@
 use crate::config::{self, Config};
 use crate::platform::{self, capture, clipboard, save, snipping, tray};
 use image::RgbaImage;
+use screenxoter_editor::annotation::Style;
 use screenxoter_editor::compose::crop_desktop;
 use screenxoter_editor::desktop::{DeskRect, Desktop};
 use screenxoter_editor::overlay_ui::{Action, CaptureMode, OverlayOutcome};
@@ -72,6 +73,26 @@ pub fn overlays_stale(
 ) -> bool {
     monitors_changed(current, overlay_monitors)
         || monitors_changed(&expected_window_keys(current), overlay_windows)
+}
+
+/// The drawing style to start with: the one used last time, if any.
+pub fn initial_style(config: &Config) -> Style {
+    let default = Style::default();
+    Style::from_parts(
+        config.draw_color.unwrap_or(default.rgb()),
+        config.draw_width.unwrap_or(default.width),
+    )
+}
+
+/// Records `style` as the one to start with next time; true if it changed.
+pub fn remember_style(config: &mut Config, style: Style) -> bool {
+    let (color, width) = (Some(style.rgb()), Some(style.width));
+    if config.draw_color == color && config.draw_width == width {
+        return false;
+    }
+    config.draw_color = color;
+    config.draw_width = width;
+    true
 }
 
 /// Gives each overlay (by monitor position) its capture: exact position
@@ -237,6 +258,7 @@ impl App {
             self.config.capture_mode,
             cursor,
         );
+        self.desk.set_style(initial_style(&self.config));
         let now = self.now();
         for (index, (overlay, image)) in self.overlays.iter_mut().zip(&session).enumerate() {
             let (p, s) = (overlay.monitor_position(), overlay.monitor_size());
@@ -295,6 +317,9 @@ impl App {
         copied: Option<DeskRect>,
         toast: Option<&'static str>,
     ) -> Option<Vec<Option<RgbaImage>>> {
+        if remember_style(&mut self.config, self.desk.style()) {
+            self.store_config();
+        }
         let toast_on = self.desk.toolbar_monitor();
         for (i, overlay) in self.overlays.iter_mut().enumerate() {
             let (p, s) = (overlay.monitor_position(), overlay.monitor_size());
@@ -555,6 +580,21 @@ mod tests {
     fn overlay_without_capture_gets_none() {
         let assigned = assign_captures(&[(0, 0), (1920, 0)], vec![cap(0, 0, 1)]);
         assert_eq!(tags(&assigned), vec![Some(1), None]);
+    }
+
+    #[test]
+    fn a_fresh_config_starts_with_the_default_style() {
+        assert_eq!(initial_style(&Config::default()), Style::default());
+    }
+
+    #[test]
+    fn the_last_style_is_remembered_and_restored() {
+        let mut config = Config::default();
+        let green_thick = Style::from_parts([34, 197, 94], 10.0);
+        assert!(remember_style(&mut config, green_thick));
+        assert_eq!(initial_style(&config), green_thick);
+        // Nothing changed: nothing to save.
+        assert!(!remember_style(&mut config, green_thick));
     }
 
     #[test]

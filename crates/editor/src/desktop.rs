@@ -209,6 +209,12 @@ impl Desktop {
         self.style
     }
 
+    /// Sets the style for new drawings (e.g. the one used last time).
+    pub fn set_style(&mut self, style: Style) {
+        self.style = style;
+        self.changed();
+    }
+
     pub fn set_color(&mut self, color: egui::Color32) {
         self.style.color = color;
         self.changed();

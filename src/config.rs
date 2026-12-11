@@ -3,12 +3,15 @@
 use screenxoter_editor::overlay_ui::CaptureMode;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Config {
     /// The user said no to turning off Snipping Tool's PrintScreen option.
     pub snipping_prompt_dismissed: bool,
     /// The last capture mode used; the overlay opens in it.
     pub capture_mode: CaptureMode,
+    /// The last drawing color (RGB) and stroke width, reused next time.
+    pub draw_color: Option<[u8; 3]>,
+    pub draw_width: Option<f32>,
 }
 
 /// Parses `key = value` lines. Blank lines, `#` comments, unknown keys and
@@ -29,6 +32,19 @@ pub fn parse(text: &str) -> Config {
                     config.snipping_prompt_dismissed = on;
                 }
             }
+            "draw_color" => {
+                if let Some(rgb) = parse_hex_rgb(value) {
+                    config.draw_color = Some(rgb);
+                }
+            }
+            "draw_width" => {
+                if let Ok(width) = value.parse::<f32>()
+                    && width.is_finite()
+                    && width > 0.0
+                {
+                    config.draw_width = Some(width);
+                }
+            }
             "capture_mode" => {
                 if let Some(mode) = CaptureMode::from_key(value) {
                     config.capture_mode = mode;
@@ -41,11 +57,28 @@ pub fn parse(text: &str) -> Config {
 }
 
 pub fn render(config: &Config) -> String {
-    format!(
+    let mut out = format!(
         "snipping_prompt_dismissed = {}\ncapture_mode = {}\n",
         config.snipping_prompt_dismissed,
         config.capture_mode.key()
-    )
+    );
+    if let Some([r, g, b]) = config.draw_color {
+        out += &format!("draw_color = {r:02x}{g:02x}{b:02x}\n");
+    }
+    if let Some(width) = config.draw_width {
+        out += &format!("draw_width = {width}\n");
+    }
+    out
+}
+
+/// `rrggbb` (optionally with a leading `#`) as RGB.
+fn parse_hex_rgb(text: &str) -> Option<[u8; 3]> {
+    let hex = text.strip_prefix('#').unwrap_or(text);
+    if hex.len() != 6 || !hex.is_ascii() {
+        return None;
+    }
+    let channel = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).ok();
+    Some([channel(0)?, channel(2)?, channel(4)?])
 }
 
 /// Reads the config; a missing file means defaults, an unreadable one is logged.
@@ -94,10 +127,23 @@ mod tests {
     }
 
     #[test]
+    fn parse_drawing_style() {
+        let config = parse("draw_color = 22c55e\ndraw_width = 10");
+        assert_eq!(config.draw_color, Some([34, 197, 94]));
+        assert_eq!(config.draw_width, Some(10.0));
+        assert_eq!(
+            parse("draw_color = purple\ndraw_width = wide"),
+            Config::default()
+        );
+    }
+
+    #[test]
     fn render_roundtrips_every_field() {
         let config = Config {
             snipping_prompt_dismissed: true,
             capture_mode: CaptureMode::Screen,
+            draw_color: Some([139, 92, 246]),
+            draw_width: Some(3.0),
         };
         assert_eq!(parse(&render(&config)), config);
     }
