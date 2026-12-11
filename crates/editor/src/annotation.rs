@@ -30,9 +30,11 @@ pub enum Tool {
     #[default]
     Move,
     Rect,
+    Ellipse,
     Line,
     Arrow,
     Pen,
+    Text,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -54,10 +56,19 @@ impl Default for Style {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Shape {
     Rect(Pos2, Pos2),
+    /// The ellipse inscribed in the rectangle between the two corners.
+    Ellipse(Pos2, Pos2),
     Line(Pos2, Pos2),
     /// From the tail to the tip.
     Arrow(Pos2, Pos2),
     Pen(Vec<Pos2>),
+    /// Text whose first line's top-left is at `pos`; `size` is the font size
+    /// in pixels.
+    Text {
+        pos: Pos2,
+        text: String,
+        size: f32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -69,21 +80,23 @@ pub struct Annotation {
 impl Annotation {
     fn translate(&mut self, d: Vec2) {
         match &mut self.shape {
-            Shape::Rect(a, b) | Shape::Line(a, b) | Shape::Arrow(a, b) => {
+            Shape::Rect(a, b) | Shape::Ellipse(a, b) | Shape::Line(a, b) | Shape::Arrow(a, b) => {
                 *a += d;
                 *b += d;
             }
             Shape::Pen(points) => points.iter_mut().for_each(|p| *p += d),
+            Shape::Text { pos, .. } => *pos += d,
         }
     }
 
     /// Big enough to be intentional.
     fn is_meaningful(&self) -> bool {
         match &self.shape {
-            Shape::Rect(a, b) | Shape::Line(a, b) | Shape::Arrow(a, b) => {
+            Shape::Rect(a, b) | Shape::Ellipse(a, b) | Shape::Line(a, b) | Shape::Arrow(a, b) => {
                 a.distance(*b) >= MIN_SIZE
             }
             Shape::Pen(points) => points.len() >= 2,
+            Shape::Text { text, .. } => !text.trim().is_empty(),
         }
     }
 }
@@ -97,11 +110,14 @@ pub struct Annotations {
 }
 
 impl Annotations {
-    /// Starts a shape at `p` (nothing for the move tool).
+    /// Starts a shape at `p` (nothing for the move tool; a text box for the
+    /// text tool).
     pub fn begin(&mut self, tool: Tool, p: Pos2, style: Style) {
         let shape = match tool {
             Tool::Move => return,
+            Tool::Text => return self.begin_text(p, style),
             Tool::Rect => Shape::Rect(p, p),
+            Tool::Ellipse => Shape::Ellipse(p, p),
             Tool::Line => Shape::Line(p, p),
             Tool::Arrow => Shape::Arrow(p, p),
             Tool::Pen => Shape::Pen(vec![p]),
@@ -109,13 +125,51 @@ impl Annotations {
         self.drawing = Some(Annotation { shape, style });
     }
 
+    /// Starts typing text at `p`, keeping any text already being typed.
+    pub fn begin_text(&mut self, p: Pos2, style: Style) {
+        self.finish();
+        let shape = Shape::Text {
+            pos: p,
+            text: String::new(),
+            size: text_size(style.width),
+        };
+        self.drawing = Some(Annotation { shape, style });
+    }
+
+    /// The text being typed, if any.
+    pub fn editing_text_mut(&mut self) -> Option<&mut String> {
+        match self.drawing.as_mut().map(|a| &mut a.shape) {
+            Some(Shape::Text { text, .. }) => Some(text),
+            _ => None,
+        }
+    }
+
+    pub fn is_editing_text(&self) -> bool {
+        matches!(
+            self.drawing.as_ref().map(|a| &a.shape),
+            Some(Shape::Text { .. })
+        )
+    }
+
     /// Continues the shape being drawn to `p`.
     pub fn extend(&mut self, p: Pos2) {
+        self.extend_constrained(p, false);
+    }
+
+    /// Continues the shape being drawn to `p`; with `constrain` (Shift),
+    /// rectangles and ellipses become squares and circles, and lines and
+    /// arrows snap to 45° steps.
+    pub fn extend_constrained(&mut self, p: Pos2, constrain: bool) {
         let Some(drawing) = self.drawing.as_mut() else {
             return;
         };
         match &mut drawing.shape {
-            Shape::Rect(_, b) | Shape::Line(_, b) | Shape::Arrow(_, b) => *b = p,
+            Shape::Rect(a, b) | Shape::Ellipse(a, b) => {
+                *b = if constrain { square_corner(*a, p) } else { p };
+            }
+            Shape::Line(a, b) | Shape::Arrow(a, b) => {
+                *b = if constrain { snap_45(*a, p) } else { p };
+            }
             Shape::Pen(points) => {
                 if points
                     .last()
@@ -124,6 +178,7 @@ impl Annotations {
                     points.push(p);
                 }
             }
+            Shape::Text { .. } => {}
         }
     }
 
@@ -137,8 +192,9 @@ impl Annotations {
         }
     }
 
+    /// A shape is being dragged out (typing text doesn't count).
     pub fn is_drawing(&self) -> bool {
-        self.drawing.is_some()
+        self.drawing.is_some() && !self.is_editing_text()
     }
 
     pub fn can_undo(&self) -> bool {
@@ -194,7 +250,54 @@ impl Annotations {
 }
 
 fn head_length(width: f32) -> f32 {
-    (width * 4.0).max(12.0)
+    (width * 5.0).max(18.0)
+}
+
+/// The far corner of a square from `a` towards `p`.
+fn square_corner(a: Pos2, p: Pos2) -> Pos2 {
+    let d = p - a;
+    let side = d.x.abs().max(d.y.abs());
+    let sign = |v: f32| if v < 0.0 { -1.0 } else { 1.0 };
+    a + Vec2::new(sign(d.x) * side, sign(d.y) * side)
+}
+
+/// `p` moved onto the nearest 45° direction from `a`, keeping the length.
+fn snap_45(a: Pos2, p: Pos2) -> Pos2 {
+    let d = p - a;
+    let step = std::f32::consts::FRAC_PI_4;
+    let angle = (d.y.atan2(d.x) / step).round() * step;
+    a + Vec2::new(angle.cos(), angle.sin()) * d.length()
+}
+
+/// A rounder version of a pen stroke (two passes of Chaikin's corner
+/// cutting), keeping its first and last points.
+pub fn smooth_points(points: &[Pos2]) -> Vec<Pos2> {
+    let mut out = points.to_vec();
+    for _ in 0..2 {
+        if out.len() < 3 {
+            break;
+        }
+        let mut next = Vec::with_capacity(out.len() * 2);
+        next.push(out[0]);
+        for pair in out.windows(2) {
+            next.push(pair[0].lerp(pair[1], 0.25));
+            next.push(pair[0].lerp(pair[1], 0.75));
+        }
+        if let Some(last) = out.last() {
+            next.push(*last);
+        }
+        out = next;
+    }
+    out
+}
+
+/// Font size (pixels) for text, following the width choice: small, medium,
+/// large.
+pub fn text_size(width: f32) -> f32 {
+    match WIDTHS.iter().position(|w| *w == width) {
+        Some(i) => [20.0, 30.0, 44.0][i],
+        None => width * 5.0,
+    }
 }
 
 /// The filled triangle at the tip `b` of an arrow from `a`: tip, left, right.
@@ -339,6 +442,105 @@ mod tests {
         let thick = arrow_head(pos2(0., 0.), pos2(100., 0.), 12.0).unwrap();
         assert!(thick[1].distance(thick[2]) > thin[1].distance(thin[2]));
         assert!(arrow_head(pos2(5., 5.), pos2(5., 5.), 6.0).is_none());
+    }
+
+    #[test]
+    fn arrow_heads_are_at_least_18_px_and_five_times_the_width() {
+        let [tip, left, _] = arrow_head(pos2(0., 0.), pos2(100., 0.), 2.0).unwrap();
+        assert!((tip.x - left.x - 18.0).abs() < 1e-3);
+        let [tip, left, _] = arrow_head(pos2(0., 0.), pos2(200., 0.), 10.0).unwrap();
+        assert!((tip.x - left.x - 50.0).abs() < 1e-3);
+    }
+
+    fn drag_with_shift(tool: Tool, to: (f32, f32)) -> Shape {
+        let mut a = Annotations::default();
+        a.begin(tool, pos2(0., 0.), style());
+        a.extend_constrained(pos2(to.0, to.1), true);
+        a.finish();
+        a.iter().next().unwrap().shape.clone()
+    }
+
+    #[test]
+    fn shift_makes_squares_and_circles() {
+        assert_eq!(
+            drag_with_shift(Tool::Rect, (100., 40.)),
+            Shape::Rect(pos2(0., 0.), pos2(100., 100.))
+        );
+        assert_eq!(
+            drag_with_shift(Tool::Rect, (-30., 80.)),
+            Shape::Rect(pos2(0., 0.), pos2(-80., 80.))
+        );
+        assert_eq!(
+            drag_with_shift(Tool::Ellipse, (60., -20.)),
+            Shape::Ellipse(pos2(0., 0.), pos2(60., -60.))
+        );
+    }
+
+    #[test]
+    fn shift_snaps_lines_and_arrows_to_45_degrees() {
+        let Shape::Line(_, end) = drag_with_shift(Tool::Line, (100., 10.)) else {
+            panic!()
+        };
+        assert!(end.y.abs() < 1e-3 && end.x > 99.0);
+        let Shape::Arrow(_, end) = drag_with_shift(Tool::Arrow, (100., 90.)) else {
+            panic!()
+        };
+        assert!((end.x - end.y).abs() < 1e-3);
+        let Shape::Line(_, end) = drag_with_shift(Tool::Line, (5., -100.)) else {
+            panic!()
+        };
+        assert!(end.x.abs() < 1e-3 && end.y < -99.0);
+    }
+
+    #[test]
+    fn ellipses_are_drawn_like_rectangles() {
+        let mut a = Annotations::default();
+        draw(&mut a, Tool::Ellipse, &[(10., 10.), (80., 40.)]);
+        assert_eq!(
+            a.iter().next().unwrap().shape,
+            Shape::Ellipse(pos2(10., 10.), pos2(80., 40.))
+        );
+    }
+
+    #[test]
+    fn pen_strokes_are_smoothed_but_keep_their_ends() {
+        let corner = [pos2(0., 0.), pos2(10., 0.), pos2(10., 10.)];
+        let smooth = smooth_points(&corner);
+        assert_eq!(smooth.first(), Some(&pos2(0., 0.)));
+        assert_eq!(smooth.last(), Some(&pos2(10., 10.)));
+        assert!(smooth.len() > corner.len());
+        assert!(
+            !smooth.contains(&pos2(10., 0.)),
+            "the corner is rounded off"
+        );
+        assert_eq!(smooth_points(&corner[..2]), corner[..2].to_vec());
+    }
+
+    #[test]
+    fn text_is_typed_then_kept_unless_empty() {
+        let mut a = Annotations::default();
+        a.begin_text(pos2(5., 5.), style());
+        assert!(a.is_editing_text());
+        a.editing_text_mut().unwrap().push_str("Olá\nmundo");
+        a.finish();
+        assert!(!a.is_editing_text());
+        let Shape::Text { pos, text, size } = &a.iter().next().unwrap().shape else {
+            panic!()
+        };
+        assert_eq!(
+            (*pos, text.as_str(), *size),
+            (pos2(5., 5.), "Olá\nmundo", text_size(WIDTHS[1]))
+        );
+
+        a.begin_text(pos2(50., 50.), style());
+        a.editing_text_mut().unwrap().push_str("   ");
+        a.finish();
+        assert_eq!(a.iter().count(), 1);
+    }
+
+    #[test]
+    fn text_size_follows_the_width_choice() {
+        assert_eq!(WIDTHS.map(text_size), [20.0, 30.0, 44.0]);
     }
 
     #[test]

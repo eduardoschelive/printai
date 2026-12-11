@@ -1,7 +1,9 @@
 //! Burning annotations into the exported image, on the CPU with tiny-skia,
 //! so the copy matches what the overlay showed.
 
-use crate::annotation::{Annotation, Shape, arrow_head, arrow_shaft_end};
+use crate::annotation::{Annotation, Shape, arrow_head, arrow_shaft_end, smooth_points};
+use crate::fonts::TEXT_FONT;
+use ab_glyph::{Font, FontRef, ScaleFont, point};
 use egui::Pos2;
 use image::RgbaImage;
 use tiny_skia::{FillRule, LineCap, LineJoin, Paint, PathBuilder, PixmapMut, Stroke, Transform};
@@ -22,9 +24,15 @@ pub fn render_annotations<'a>(
             *c = ((u16::from(*c) * a + 127) / 255) as u8;
         }
     }
-    if let Some(mut pixmap) = PixmapMut::from_bytes(img.as_mut(), w, h) {
-        let offset = (origin.0 as f32, origin.1 as f32);
-        for annotation in annotations {
+    let offset = (origin.0 as f32, origin.1 as f32);
+    let font = FontRef::try_from_slice(TEXT_FONT).ok();
+    for annotation in annotations {
+        if let Shape::Text { pos, text, size } = &annotation.shape {
+            if let Some(font) = &font {
+                let at = (pos.x - offset.0, pos.y - offset.1);
+                draw_text(img, font, at, text, *size, annotation.style.color);
+            }
+        } else if let Some(mut pixmap) = PixmapMut::from_bytes(img.as_mut(), w, h) {
             draw(&mut pixmap, annotation, offset);
         }
     }
@@ -62,6 +70,13 @@ fn draw(pixmap: &mut PixmapMut, annotation: &Annotation, (ox, oy): (f32, f32)) {
             path.line_to(x0, y1);
             path.close();
         }
+        Shape::Ellipse(a, b) => {
+            let (x0, y0) = local(a.min(*b));
+            let (x1, y1) = local(a.max(*b));
+            if let Some(oval) = tiny_skia::Rect::from_ltrb(x0, y0, x1, y1) {
+                path.push_oval(oval);
+            }
+        }
         Shape::Line(a, b) => {
             path.move_to(local(*a).0, local(*a).1);
             path.line_to(local(*b).0, local(*b).1);
@@ -88,7 +103,8 @@ fn draw(pixmap: &mut PixmapMut, annotation: &Annotation, (ox, oy): (f32, f32)) {
             }
         }
         Shape::Pen(points) => {
-            let mut points = points.iter().map(|p| local(*p));
+            let smooth = smooth_points(points);
+            let mut points = smooth.iter().map(|p| local(*p));
             if let Some((x, y)) = points.next() {
                 path.move_to(x, y);
                 for (x, y) in points {
@@ -96,9 +112,61 @@ fn draw(pixmap: &mut PixmapMut, annotation: &Annotation, (ox, oy): (f32, f32)) {
                 }
             }
         }
+        Shape::Text { .. } => {}
     }
     if let Some(path) = path.finish() {
         pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    }
+}
+
+/// Draws `text` with the annotation font: `size` is the em size in pixels
+/// and `(x, y)` the first line's top-left, like egui lays it out (lines are
+/// ascent − descent + line gap apart). Blends into the premultiplied pixels.
+fn draw_text(
+    img: &mut RgbaImage,
+    font: &FontRef,
+    (x, y): (f32, f32),
+    text: &str,
+    size: f32,
+    color: egui::Color32,
+) {
+    let scaled = font.as_scaled(
+        font.pt_to_px_scale(size)
+            .unwrap_or(ab_glyph::PxScale::from(size)),
+    );
+    let row_height = scaled.ascent() - scaled.descent() + scaled.line_gap();
+    let (w, h) = img.dimensions();
+    let src = [color.r(), color.g(), color.b(), color.a()].map(f32::from);
+    for (row, line) in text.split('\n').enumerate() {
+        let baseline = y + row as f32 * row_height + scaled.ascent();
+        let mut caret = x;
+        let mut previous = None;
+        for ch in line.chars() {
+            let id = scaled.glyph_id(ch);
+            if let Some(prev) = previous {
+                caret += scaled.kern(prev, id);
+            }
+            let glyph = id.with_scale_and_position(scaled.scale(), point(caret, baseline));
+            caret += scaled.h_advance(id);
+            previous = Some(id);
+            let Some(outline) = font.outline_glyph(glyph) else {
+                continue;
+            };
+            let bounds = outline.px_bounds();
+            outline.draw(|gx, gy, coverage| {
+                let px = bounds.min.x as i64 + i64::from(gx);
+                let py = bounds.min.y as i64 + i64::from(gy);
+                if px < 0 || py < 0 || px >= i64::from(w) || py >= i64::from(h) {
+                    return;
+                }
+                let a = coverage.clamp(0.0, 1.0) * src[3] / 255.0;
+                let dst = &mut img.get_pixel_mut(px as u32, py as u32).0;
+                for c in 0..3 {
+                    dst[c] = (src[c] * a + f32::from(dst[c]) * (1.0 - a)).round() as u8;
+                }
+                dst[3] = (255.0 * a + f32::from(dst[3]) * (1.0 - a)).round() as u8;
+            });
+        }
     }
 }
 
@@ -168,6 +236,49 @@ mod tests {
         // only the filled head covers (80, 53).
         assert_eq!(img.get_pixel(80, 53).0, RED);
         assert_eq!(img.get_pixel(40, 50).0, RED);
+    }
+
+    #[test]
+    fn ellipses_are_stroked_inside_their_box() {
+        let mut img = white(100, 100);
+        let ellipse = red(Shape::Ellipse(pos2(10., 20.), pos2(90., 80.)));
+        render_annotations(&mut img, (0, 0), [&ellipse]);
+        assert_eq!(img.get_pixel(50, 20).0, RED); // top of the curve
+        assert_eq!(img.get_pixel(50, 50).0, WHITE); // inside
+        assert_eq!(img.get_pixel(12, 22).0, WHITE); // the box corner is outside it
+    }
+
+    fn red_pixels_in(img: &RgbaImage, x: std::ops::Range<u32>, y: std::ops::Range<u32>) -> usize {
+        y.flat_map(|y| x.clone().map(move |x| (x, y)))
+            .filter(|&(x, y)| img.get_pixel(x, y).0 == RED)
+            .count()
+    }
+
+    #[test]
+    fn text_is_drawn_from_its_top_left_in_its_color() {
+        let mut img = white(200, 120);
+        let text = red(Shape::Text {
+            pos: pos2(10., 10.),
+            text: "Hi".into(),
+            size: 40.0,
+        });
+        render_annotations(&mut img, (0, 0), [&text]);
+        assert!(red_pixels_in(&img, 10..80, 10..60) > 100);
+        assert_eq!(red_pixels_in(&img, 0..200, 70..120), 0);
+        assert_eq!(red_pixels_in(&img, 0..9, 0..120), 0);
+    }
+
+    #[test]
+    fn text_lines_stack_downwards() {
+        let mut img = white(200, 200);
+        let text = red(Shape::Text {
+            pos: pos2(10., 10.),
+            text: "A\nB".into(),
+            size: 40.0,
+        });
+        render_annotations(&mut img, (0, 0), [&text]);
+        // Line height is about 1.2 em: the second line is drawn around y 60..100.
+        assert!(red_pixels_in(&img, 10..60, 62..100) > 100);
     }
 
     #[test]

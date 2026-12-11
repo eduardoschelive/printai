@@ -15,7 +15,8 @@ After selecting, an editing bar appears next to the selection:
 | Button | Shortcut | What it does |
 |---|---|---|
 | Move | **V** | Drag the selection (drawings come along) |
-| Rectangle, Line, Arrow, Pen | **R**, **L**, **A**, **P** | Draw over the selection |
+| Rectangle, Ellipse, Line, Arrow, Pen | **R**, **E**, **L**, **A**, **P** | Draw over the selection; hold **Shift** for squares, circles and straight (45°) lines and arrows |
+| Text | **T** | Click and type (Enter for a new line, Esc or click elsewhere to finish); size follows the width |
 | Color, Width | | Pick the color and stroke width for new drawings |
 | Undo, Redo | **Ctrl+Z**, **Ctrl+Y** / **Ctrl+Shift+Z** | Step through the drawings |
 | Cancel | **Esc**, right click | Close without copying |
@@ -58,3 +59,7 @@ cargo test --workspace --target x86_64-pc-windows-gnu  # everything, runs on Win
 **Snipping Tool opens together with screenxoter.** Windows 11 opens Snipping Tool on PrintScreen by default, and a keyboard hook can't stop it. When screenxoter detects this it offers to turn that option off for you (you can also use *Fix PrintScreen conflict…* in the tray menu). To do it by hand, turn off *Use the Print screen key to open screen capture* in Settings > Accessibility > Keyboard.
 
 **Nothing happens on PrintScreen.** Check the log file above. Only one screenxoter runs at a time; a second one exits immediately.
+
+## Credits
+
+Text drawings use [Inter](https://rsms.me/inter/) SemiBold by The Inter Project Authors, under the SIL Open Font License 1.1 (`crates/editor/assets/Inter-LICENSE.txt`).

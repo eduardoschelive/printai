@@ -7,6 +7,7 @@ pub mod blur;
 pub mod compose;
 pub mod desktop;
 pub mod edit_bar;
+pub mod fonts;
 pub mod geometry;
 pub mod overlay_ui;
 pub mod overlay_window;

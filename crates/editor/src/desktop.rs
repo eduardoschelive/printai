@@ -56,6 +56,8 @@ pub struct Desktop {
     tool: Tool,
     style: Style,
     annotations: Annotations,
+    /// Shift is held: squares, circles, 45° lines.
+    constrain: bool,
     /// The monitor showing the mode bar and hint: where PrintScreen was
     /// pressed (the cursor's monitor), else the first one.
     controls: usize,
@@ -88,6 +90,7 @@ impl Desktop {
             tool: Tool::default(),
             style: Style::default(),
             annotations: Annotations::default(),
+            constrain: false,
             lit,
             revision: 0,
         }
@@ -149,8 +152,53 @@ impl Desktop {
     }
 
     pub fn set_tool(&mut self, tool: Tool) {
+        self.commit_text();
         self.tool = tool;
         self.changed();
+    }
+
+    /// Whether Shift is held (squares, circles, 45° lines); reshapes the
+    /// drawing in progress right away.
+    pub fn set_constrain(&mut self, on: bool) {
+        if self.constrain == on {
+            return;
+        }
+        self.constrain = on;
+        if self.annotations.is_drawing()
+            && let Some((_, p)) = self.pointer
+        {
+            let p = self.clamp_to_selection(p);
+            self.annotations.extend_constrained(p, on);
+        }
+        self.changed();
+    }
+
+    pub fn is_editing_text(&self) -> bool {
+        self.annotations.is_editing_text()
+    }
+
+    /// The text being typed, to edit in place.
+    pub fn editing_text_mut(&mut self) -> Option<&mut String> {
+        self.changed();
+        self.annotations.editing_text_mut()
+    }
+
+    /// Where the text being typed is, its font size and color.
+    pub fn editing_text(&self) -> Option<(Pos2, f32, egui::Color32)> {
+        self.annotations.iter().last().and_then(|a| match &a.shape {
+            crate::annotation::Shape::Text { pos, size, .. } if self.is_editing_text() => {
+                Some((*pos, *size, a.style.color))
+            }
+            _ => None,
+        })
+    }
+
+    /// Keeps the text being typed (dropped if empty).
+    pub fn commit_text(&mut self) {
+        if self.annotations.is_editing_text() {
+            self.annotations.finish();
+            self.changed();
+        }
     }
 
     pub fn style(&self) -> Style {
@@ -242,7 +290,7 @@ impl Desktop {
         }
         if self.annotations.is_drawing() {
             let p = self.clamp_to_selection(p);
-            self.annotations.extend(p);
+            self.annotations.extend_constrained(p, self.constrain);
         }
         self.changed();
     }
@@ -279,7 +327,7 @@ impl Desktop {
     pub fn release(&mut self, p: Pos2) {
         if self.annotations.is_drawing() {
             let p = self.clamp_to_selection(p);
-            self.annotations.extend(p);
+            self.annotations.extend_constrained(p, self.constrain);
             self.annotations.finish();
             self.changed();
             return;
@@ -775,6 +823,50 @@ mod tests {
         d.pointer_moved(0, Some(pos2(200., 200.)));
         d.release_at_pointer();
         assert!(!d.is_busy());
+        assert_eq!(d.annotations().iter().count(), 1);
+    }
+
+    #[test]
+    fn shift_while_dragging_makes_a_square() {
+        let mut d = desk(CaptureMode::Area);
+        selected_area(&mut d);
+        d.set_tool(Tool::Rect);
+        d.pointer_moved(0, Some(pos2(150., 150.)));
+        d.press(pos2(150., 150.));
+        d.set_constrain(true);
+        d.pointer_moved(0, Some(pos2(250., 180.)));
+        d.release(pos2(250., 180.));
+        let shape = &d.annotations().iter().next().unwrap().shape;
+        assert_eq!(*shape, Shape::Rect(pos2(150., 150.), pos2(250., 250.)));
+    }
+
+    #[test]
+    fn the_text_tool_types_where_clicked() {
+        let mut d = desk(CaptureMode::Area);
+        selected_area(&mut d);
+        d.set_tool(Tool::Text);
+        d.press(pos2(200., 150.));
+        d.release(pos2(200., 150.));
+        assert!(d.is_editing_text());
+        d.editing_text_mut().unwrap().push_str("Oi");
+        assert_eq!(d.editing_text().map(|(p, _, _)| p), Some(pos2(200., 150.)));
+        d.commit_text();
+        assert!(!d.is_editing_text());
+        let Shape::Text { text, .. } = &d.annotations().iter().next().unwrap().shape else {
+            panic!("expected text");
+        };
+        assert_eq!(text, "Oi");
+    }
+
+    #[test]
+    fn switching_tools_keeps_the_text_being_typed() {
+        let mut d = desk(CaptureMode::Area);
+        selected_area(&mut d);
+        d.set_tool(Tool::Text);
+        d.press(pos2(200., 150.));
+        d.editing_text_mut().unwrap().push_str("Oi");
+        d.set_tool(Tool::Arrow);
+        assert!(!d.is_editing_text());
         assert_eq!(d.annotations().iter().count(), 1);
     }
 

@@ -5,10 +5,11 @@
 
 use crate::anim::{Tween, progress};
 use crate::annotation::{
-    Annotation, PALETTE, Shape as Drawn, Tool, WIDTHS, arrow_head, arrow_shaft_end,
+    Annotation, PALETTE, Shape as Drawn, Tool, WIDTHS, arrow_head, arrow_shaft_end, smooth_points,
 };
 use crate::desktop::{DeskRect, Desktop};
 use crate::edit_bar::{BarButton, EditBar, Popover, edit_bar, popover_layout, tooltip};
+use crate::fonts::TEXT_FAMILY;
 use egui::epaint::{RectShape, Shadow};
 use egui::{
     Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Key, Painter, PointerButton, Pos2, Rect,
@@ -194,6 +195,10 @@ pub struct OverlayState {
     hint: Option<(&'static str, f64)>,
     popover: Option<(Popover, f64)>,
     hovered: Option<(BarButton, f64)>,
+    /// The text box being typed in on this monitor (from the last frame), and
+    /// whether it already got keyboard focus.
+    text_rect: Option<Rect>,
+    text_focused: bool,
 }
 
 impl OverlayState {
@@ -293,10 +298,60 @@ pub fn overlay_ui(
     if paint(ui, state, desk, &input, map, view, now) {
         ui.ctx().request_repaint();
     }
+    if state.is_closing() {
+        state.text_rect = None;
+    } else {
+        text_editor(ui, state, desk, map);
+    }
     outcome
 }
 
-#[derive(Default)]
+/// The text box for the text being typed, if it sits on this monitor: an
+/// egui text edit with the text-drawing font and color, a purple caret, no
+/// frame, as wide as the selection allows.
+fn text_editor(ui: &mut egui::Ui, state: &mut OverlayState, desk: &mut Desktop, map: Mapping) {
+    let Some((pos, size, color)) = desk.editing_text() else {
+        state.text_rect = None;
+        state.text_focused = false;
+        return;
+    };
+    let at = map.to_local(pos);
+    if !map.screen.contains(at) {
+        state.text_rect = None;
+        return;
+    }
+    let font = FontId::new(
+        size / map.px_per_point.y,
+        egui::FontFamily::Name(TEXT_FAMILY.into()),
+    );
+    let right = desk.selection().map_or(map.screen.max.x, |sel| {
+        map.rect_to_local(sel).max.x.min(map.screen.max.x)
+    });
+    let width = (right - at.x).max(font.size);
+    let Some(text) = desk.editing_text_mut() else {
+        return;
+    };
+    let visuals = ui.visuals_mut();
+    visuals.text_cursor.stroke = Stroke::new(2.0, ACCENT_LIGHT);
+    visuals.selection.bg_fill = ACCENT.gamma_multiply(0.45);
+    let edit = egui::TextEdit::multiline(text)
+        .id_salt("annotation-text")
+        .font(font)
+        .text_color(color)
+        .hint_text("Type…")
+        .frame(egui::Frame::NONE)
+        .desired_width(width)
+        .desired_rows(1);
+    let area = Rect::from_min_max(at, pos2(right.max(at.x + width), map.screen.max.y));
+    let response = ui.put(area, edit);
+    if !state.text_focused {
+        response.request_focus();
+        state.text_focused = true;
+    }
+    state.text_rect = Some(response.rect);
+}
+
+#[derive(Default, Clone, Copy)]
 struct Input {
     escape: bool,
     mode_key: Option<CaptureMode>,
@@ -305,6 +360,7 @@ struct Input {
     redo: bool,
     action: Option<Action>,
     right_click: bool,
+    shift: bool,
     pressed: bool,
     released: bool,
     pos: Option<Pos2>,
@@ -339,9 +395,11 @@ fn read_input(ctx: &egui::Context) -> Input {
             tool_key: [
                 (Key::V, Tool::Move),
                 (Key::R, Tool::Rect),
+                (Key::E, Tool::Ellipse),
                 (Key::L, Tool::Line),
                 (Key::A, Tool::Arrow),
                 (Key::P, Tool::Pen),
+                (Key::T, Tool::Text),
             ]
             .into_iter()
             .find(|(k, _)| plain(*k))
@@ -351,6 +409,7 @@ fn read_input(ctx: &egui::Context) -> Input {
                 && ((i.modifiers.shift && i.key_pressed(Key::Z)) || i.key_pressed(Key::Y)),
             action,
             right_click: i.pointer.button_pressed(PointerButton::Secondary),
+            shift: i.modifiers.shift,
             pressed: i.pointer.button_pressed(PointerButton::Primary),
             released: i.pointer.button_released(PointerButton::Primary),
             pos: i.pointer.latest_pos(),
@@ -385,9 +444,30 @@ fn handle_input(
     map: Mapping,
     view: &OverlayView,
 ) -> Option<OverlayOutcome> {
+    desk.set_constrain(input.shift);
     if input.escape && state.popover.take().is_some() {
         return None;
     }
+    // While typing text, keys belong to the text box: Esc only finishes the
+    // text, and no shortcut fires.
+    let typing = desk.is_editing_text();
+    if typing && input.escape {
+        desk.commit_text();
+        return None;
+    }
+    let input = &if typing {
+        Input {
+            pressed: input.pressed,
+            released: input.released,
+            pos: input.pos,
+            hover: input.hover,
+            pointer_event: input.pointer_event,
+            shift: input.shift,
+            ..Input::default()
+        }
+    } else {
+        *input
+    };
     if input.escape || input.right_click {
         desk.clear();
         return Some(OverlayOutcome::Cancelled);
@@ -458,9 +538,10 @@ fn handle_input(
                         .map(|_| Pressed::Dismiss)
                 }),
         };
-        if state.pressed.is_none() && popover.is_none() {
+        let in_text_box = state.text_rect.is_some_and(|r| r.contains(p));
+        if state.pressed.is_none() && popover.is_none() && !in_text_box {
             desk.press(map.to_global(p));
-            state.dragging_here = desk.is_busy();
+            state.dragging_here = desk.is_busy() && !desk.is_editing_text();
         }
     }
 
@@ -624,12 +705,19 @@ fn paint(
 
     // Drawings, clipped to the selection. They're part of the picture, so
     // they don't fade while the overlay closes.
+    let typing_here = desk
+        .editing_text()
+        .is_some_and(|(pos, _, _)| screen.contains(map.to_local(pos)));
     if let Some(sel) = desk.selection() {
         let clip = map.rect_to_local(sel).intersect(screen);
         if clip.is_positive() {
             let clipped = painter.with_clip_rect(clip);
-            for annotation in desk.annotations().iter() {
-                paint_annotation(&clipped, map, annotation);
+            let count = desk.annotations().iter().count();
+            for (i, annotation) in desk.annotations().iter().enumerate() {
+                // The text being typed here is shown by its text box instead.
+                if !(typing_here && i + 1 == count && desk.is_editing_text()) {
+                    paint_annotation(&clipped, map, annotation);
+                }
             }
         }
     }
@@ -1041,6 +1129,20 @@ fn paint_mode_icon(painter: &Painter, mode: CaptureMode, r: Rect, color: Color32
 /// A drawing, mapped onto this monitor. Round caps and joins, like the
 /// exported image.
 fn paint_annotation(painter: &Painter, map: Mapping, annotation: &Annotation) {
+    if let Drawn::Text { pos, text, size } = &annotation.shape {
+        let font = FontId::new(
+            *size / map.px_per_point.y,
+            egui::FontFamily::Name(TEXT_FAMILY.into()),
+        );
+        painter.text(
+            map.to_local(*pos),
+            Align2::LEFT_TOP,
+            text,
+            font,
+            annotation.style.color,
+        );
+        return;
+    }
     let color = annotation.style.color;
     let width = annotation.style.width / map.px_per_point.x;
     let stroke = Stroke::new(width, color);
@@ -1050,6 +1152,14 @@ fn paint_annotation(painter: &Painter, map: Mapping, annotation: &Annotation) {
         Drawn::Rect(a, b) => {
             let rect = Rect::from_two_pos(local(*a), local(*b));
             painter.rect_stroke(rect, width / 2.0, stroke, StrokeKind::Middle);
+        }
+        Drawn::Ellipse(a, b) => {
+            let rect = Rect::from_two_pos(local(*a), local(*b));
+            painter.add(Shape::ellipse_stroke(
+                rect.center(),
+                rect.size() / 2.0,
+                stroke,
+            ));
         }
         Drawn::Line(a, b) => {
             painter.line_segment([local(*a), local(*b)], stroke);
@@ -1069,7 +1179,7 @@ fn paint_annotation(painter: &Painter, map: Mapping, annotation: &Annotation) {
             }
         }
         Drawn::Pen(points) => {
-            let points: Vec<Pos2> = points.iter().map(|p| local(*p)).collect();
+            let points: Vec<Pos2> = smooth_points(points).iter().map(|p| local(*p)).collect();
             for p in &points {
                 dot(*p);
             }
@@ -1077,6 +1187,7 @@ fn paint_annotation(painter: &Painter, map: Mapping, annotation: &Annotation) {
                 painter.add(Shape::line(points, stroke));
             }
         }
+        Drawn::Text { .. } => {}
     }
 }
 
@@ -1204,8 +1315,17 @@ fn paint_bar_icon(
         BarButton::Tool(Tool::Rect) => {
             painter.rect_stroke(r.shrink(1.5 * s), 2.0 * s, stroke, StrokeKind::Middle);
         }
+        BarButton::Tool(Tool::Ellipse) => {
+            painter.add(Shape::ellipse_stroke(c, vec2(6.0, 5.0) * s, stroke));
+        }
         BarButton::Tool(Tool::Line) => {
             painter.line_segment([at(1.5, 12.5), at(12.5, 1.5)], stroke);
+        }
+        BarButton::Tool(Tool::Text) => {
+            let stroke = Stroke::new(1.9, color);
+            painter.line_segment([at(2.0, 2.0), at(12.0, 2.0)], stroke);
+            painter.line_segment([at(7.0, 2.0), at(7.0, 12.5)], stroke);
+            painter.line_segment([at(5.0, 12.5), at(9.0, 12.5)], Stroke::new(1.4, color));
         }
         BarButton::Tool(Tool::Arrow) => {
             painter.line_segment([at(1.5, 12.5), at(10.0, 4.0)], stroke);
@@ -1500,6 +1620,7 @@ mod tests {
 
         fn on(monitor: usize, mode: CaptureMode) -> Self {
             let ctx = egui::Context::default();
+            ctx.set_fonts(crate::fonts::font_definitions(None));
             let texture = ctx.load_texture(
                 "capture",
                 egui::ColorImage::filled([2, 2], egui::Color32::GRAY),
@@ -1808,6 +1929,70 @@ mod tests {
         assert_eq!(
             h.frame(vec![key(Key::Escape)]),
             Some(OverlayOutcome::Cancelled)
+        );
+    }
+
+    fn last_shape(h: &Harness) -> Drawn {
+        h.desk.annotations().iter().last().unwrap().shape.clone()
+    }
+
+    #[test]
+    fn the_text_tool_types_in_place() {
+        let mut h = Harness::new();
+        select(&mut h);
+        h.frame(vec![key(Key::T)]);
+        h.frame(click(20., 70.));
+        assert!(h.desk.is_editing_text());
+        h.frame(vec![Event::Text("Oi".into())]);
+        let Drawn::Text { pos, text, .. } = last_shape(&h) else {
+            panic!("expected text");
+        };
+        assert_eq!((pos, text.as_str()), (pos2(40., 140.), "Oi"));
+    }
+
+    #[test]
+    fn typing_letters_does_not_trigger_shortcuts() {
+        let mut h = Harness::new();
+        select(&mut h);
+        h.frame(vec![key(Key::T)]);
+        h.frame(click(20., 70.));
+        h.frame(vec![key(Key::R), Event::Text("r".into()), key(Key::Num2)]);
+        assert_eq!(h.desk.tool(), Tool::Text);
+        assert_eq!(h.desk.mode(), CaptureMode::Area);
+        assert_eq!(h.frame(vec![key(Key::Enter)]), None);
+    }
+
+    #[test]
+    fn escape_finishes_the_text_then_cancels() {
+        let mut h = Harness::new();
+        select(&mut h);
+        h.frame(vec![key(Key::T)]);
+        h.frame(click(20., 70.));
+        h.frame(vec![Event::Text("Oi".into())]);
+        assert_eq!(h.frame(vec![key(Key::Escape)]), None);
+        assert!(!h.desk.is_editing_text());
+        assert_eq!(h.desk.annotations().iter().count(), 1);
+        assert_eq!(
+            h.frame(vec![key(Key::Escape)]),
+            Some(OverlayOutcome::Cancelled)
+        );
+    }
+
+    #[test]
+    fn shift_makes_a_square_while_dragging() {
+        let shift = Modifiers::SHIFT;
+        let mut h = Harness::new();
+        select(&mut h);
+        h.frame(vec![key(Key::R)]);
+        h.frame(vec![
+            moved(20., 65.),
+            button(20., 65., PointerButton::Primary, true),
+        ]);
+        h.frame_with(shift, vec![moved(40., 70.)]);
+        h.frame_with(shift, vec![button(40., 70., PointerButton::Primary, false)]);
+        assert_eq!(
+            last_shape(&h),
+            Drawn::Rect(pos2(40., 130.), pos2(80., 170.))
         );
     }
 

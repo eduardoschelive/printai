@@ -163,19 +163,8 @@ impl OverlayWindow {
             true,
         );
 
-        if let Some(font) = font {
-            let mut fonts = egui::FontDefinitions::default();
-            fonts.font_data.insert(
-                "ui".to_owned(),
-                Arc::new(egui::FontData::from_owned(font.to_vec())),
-            );
-            fonts
-                .families
-                .entry(egui::FontFamily::Proportional)
-                .or_default()
-                .insert(0, "ui".to_owned());
-            egui.egui_ctx.set_fonts(fonts);
-        }
+        egui.egui_ctx
+            .set_fonts(crate::fonts::font_definitions(font));
 
         Ok(Self {
             egui,

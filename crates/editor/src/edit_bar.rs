@@ -28,9 +28,11 @@ const GROUPS: [&[BarButton]; 5] = [
     &[BarButton::Tool(Tool::Move)],
     &[
         BarButton::Tool(Tool::Rect),
+        BarButton::Tool(Tool::Ellipse),
         BarButton::Tool(Tool::Line),
         BarButton::Tool(Tool::Arrow),
         BarButton::Tool(Tool::Pen),
+        BarButton::Tool(Tool::Text),
     ],
     &[BarButton::Color, BarButton::Width],
     &[BarButton::Undo, BarButton::Redo],
@@ -161,10 +163,12 @@ pub fn popover_layout(kind: Popover, bar: &EditBar, screen: Rect) -> PopoverLayo
 pub fn tooltip(button: BarButton) -> &'static str {
     match button {
         BarButton::Tool(Tool::Move) => "Move  V",
-        BarButton::Tool(Tool::Rect) => "Rectangle  R",
-        BarButton::Tool(Tool::Line) => "Line  L",
-        BarButton::Tool(Tool::Arrow) => "Arrow  A",
+        BarButton::Tool(Tool::Rect) => "Rectangle  R  (Shift: square)",
+        BarButton::Tool(Tool::Ellipse) => "Ellipse  E  (Shift: circle)",
+        BarButton::Tool(Tool::Line) => "Line  L  (Shift: straight)",
+        BarButton::Tool(Tool::Arrow) => "Arrow  A  (Shift: straight)",
         BarButton::Tool(Tool::Pen) => "Pen  P",
+        BarButton::Tool(Tool::Text) => "Text  T",
         BarButton::Color => "Color",
         BarButton::Width => "Width",
         BarButton::Undo => "Undo  Ctrl+Z",
@@ -196,9 +200,11 @@ mod tests {
             vec![
                 BarButton::Tool(Tool::Move),
                 BarButton::Tool(Tool::Rect),
+                BarButton::Tool(Tool::Ellipse),
                 BarButton::Tool(Tool::Line),
                 BarButton::Tool(Tool::Arrow),
                 BarButton::Tool(Tool::Pen),
+                BarButton::Tool(Tool::Text),
                 BarButton::Color,
                 BarButton::Width,
                 BarButton::Undo,
@@ -274,8 +280,16 @@ mod tests {
 
     #[test]
     fn tooltips_name_the_shortcut() {
-        assert_eq!(tooltip(BarButton::Tool(Tool::Rect)), "Rectangle  R");
+        assert_eq!(
+            tooltip(BarButton::Tool(Tool::Rect)),
+            "Rectangle  R  (Shift: square)"
+        );
         assert_eq!(tooltip(BarButton::Copy), "Copy  Enter");
+        assert_eq!(
+            tooltip(BarButton::Tool(Tool::Ellipse)),
+            "Ellipse  E  (Shift: circle)"
+        );
+        assert_eq!(tooltip(BarButton::Tool(Tool::Text)), "Text  T");
         assert_eq!(tooltip(BarButton::Save), "Save  Ctrl+S");
     }
 }

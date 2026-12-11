@@ -2928,6 +2928,7 @@ dependencies = [
 name = "screenxoter_editor"
 version = "0.1.0"
 dependencies = [
+ "ab_glyph",
  "egui",
  "egui_glow",
  "glow",
