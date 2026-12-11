@@ -2,3 +2,4 @@
 //! This crate must never depend on OS-specific APIs.
 
 pub mod geometry;
+pub mod session;
