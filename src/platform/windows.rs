@@ -175,3 +175,9 @@ pub fn cursor_position() -> Option<(i32, i32)> {
     unsafe { GetCursorPos(&mut p) }.ok()?;
     Some((p.x, p.y))
 }
+
+/// Keeps overlay windows out of the taskbar and Alt+Tab.
+pub fn tweak_overlay(window: &winit::window::Window) {
+    use winit::platform::windows::WindowExtWindows;
+    window.set_skip_taskbar(true);
+}

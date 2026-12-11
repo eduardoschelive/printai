@@ -10,5 +10,5 @@ pub mod tray;
 mod windows;
 #[cfg(target_os = "windows")]
 pub use windows::{
-    HookGuard, InstanceGuard, acquire_single_instance, cursor_position, start_printscreen_hook,
+    acquire_single_instance, cursor_position, start_printscreen_hook, tweak_overlay,
 };
