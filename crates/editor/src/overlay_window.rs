@@ -2,7 +2,8 @@
 //! OpenGL context and egui instance. Created hidden at startup; `show` only
 //! uploads the capture and makes it visible, so PrintScreen responds at once.
 
-use crate::overlay_ui::{CaptureMode, OverlayOutcome, SelectionState, overlay_ui};
+use crate::blur::blurred_thumbnail;
+use crate::overlay_ui::{CaptureMode, OverlayOutcome, OverlayView, SelectionState, overlay_ui};
 use egui_glow::EguiGlow;
 use glutin::config::ConfigTemplateBuilder;
 use glutin::context::{
@@ -10,7 +11,7 @@ use glutin::context::{
     PossiblyCurrentGlContext,
 };
 use glutin::display::{GetGlDisplay, GlDisplay};
-use glutin::surface::{GlSurface, Surface, SurfaceAttributesBuilder, WindowSurface};
+use glutin::surface::{GlSurface, Surface, SurfaceAttributesBuilder, SwapInterval, WindowSurface};
 use glutin_winit::{ApiPreference, DisplayBuilder, GlWindow};
 use image::RgbaImage;
 use raw_window_handle::HasWindowHandle;
@@ -38,6 +39,15 @@ pub fn overlay_window_size(monitor: PhysicalSize<u32>) -> PhysicalSize<u32> {
     )
 }
 
+/// How much smaller the blurred copy behind the glass panels is.
+const BLUR_FACTOR: u32 = 16;
+
+struct Capture {
+    texture: egui::TextureHandle,
+    blurred: egui::TextureHandle,
+    size: [u32; 2],
+}
+
 pub struct OverlayWindow {
     // Field order is drop order: egui and GL objects go before the window.
     egui: EguiGlow,
@@ -46,7 +56,7 @@ pub struct OverlayWindow {
     window: Window,
     monitor_position: PhysicalPosition<i32>,
     monitor_size: PhysicalSize<u32>,
-    capture: Option<(egui::TextureHandle, [u32; 2])>,
+    capture: Option<Capture>,
     state: SelectionState,
     mode: CaptureMode,
     visible: bool,
@@ -54,14 +64,24 @@ pub struct OverlayWindow {
 
 impl OverlayWindow {
     /// Creates the overlay for `monitor`, hidden.
-    pub fn new(event_loop: &ActiveEventLoop, monitor: MonitorHandle) -> Result<Self, String> {
+    /// Creates the overlay for `monitor`, hidden. `font` (a TTF/OTF file)
+    /// replaces egui's default UI font when given.
+    pub fn new(
+        event_loop: &ActiveEventLoop,
+        monitor: MonitorHandle,
+        font: Option<&[u8]>,
+    ) -> Result<Self, String> {
         // glutin's config picker and egui_glow's painter setup can only report
         // failure by panicking; turn that into an error instead of a crash.
-        catch_unwind(AssertUnwindSafe(|| Self::create(event_loop, monitor)))
+        catch_unwind(AssertUnwindSafe(|| Self::create(event_loop, monitor, font)))
             .unwrap_or_else(|_| Err("OpenGL setup panicked".into()))
     }
 
-    fn create(event_loop: &ActiveEventLoop, monitor: MonitorHandle) -> Result<Self, String> {
+    fn create(
+        event_loop: &ActiveEventLoop,
+        monitor: MonitorHandle,
+        font: Option<&[u8]>,
+    ) -> Result<Self, String> {
         let monitor_position = monitor.position();
         let monitor_size = monitor.size();
         let attributes = Window::default_attributes()
@@ -119,6 +139,12 @@ impl OverlayWindow {
         let gl_context = context
             .make_current(&gl_surface)
             .map_err(|e| format!("activating OpenGL context: {e}"))?;
+        // Don't block on vsync: with one window per monitor, each swap would
+        // wait for the others and halve the animation frame rate. The
+        // overlays are ordinary composed windows, so there is no tearing.
+        if let Err(e) = gl_surface.set_swap_interval(&gl_context, SwapInterval::DontWait) {
+            log::warn!("disabling vsync wait: {e}");
+        }
 
         // SAFETY: the loader returns function pointers from the context made
         // current just above; a name with a NUL byte yields a null pointer.
@@ -136,6 +162,20 @@ impl OverlayWindow {
             Some(window.scale_factor() as f32),
             true,
         );
+
+        if let Some(font) = font {
+            let mut fonts = egui::FontDefinitions::default();
+            fonts.font_data.insert(
+                "ui".to_owned(),
+                Arc::new(egui::FontData::from_owned(font.to_vec())),
+            );
+            fonts
+                .families
+                .entry(egui::FontFamily::Proportional)
+                .or_default()
+                .insert(0, "ui".to_owned());
+            egui.egui_ctx.set_fonts(fonts);
+        }
 
         Ok(Self {
             egui,
@@ -188,7 +228,7 @@ impl OverlayWindow {
     /// Switches the capture mode, dropping any selection in progress.
     pub fn set_mode(&mut self, mode: CaptureMode) {
         self.mode = mode;
-        self.state = SelectionState::default();
+        self.state.clear_selection();
         if self.visible {
             self.window.request_redraw();
         }
@@ -202,15 +242,31 @@ impl OverlayWindow {
 
     fn set_capture(&mut self, capture: &RgbaImage) {
         let size = [capture.width(), capture.height()];
+        let ctx = &self.egui.egui_ctx;
         let image = egui::ColorImage::from_rgba_unmultiplied(
             [size[0] as usize, size[1] as usize],
             capture.as_raw(),
         );
-        let texture =
-            self.egui
-                .egui_ctx
-                .load_texture("capture", image, egui::TextureOptions::NEAREST);
-        self.capture = Some((texture, size));
+        let texture = ctx.load_texture("capture", image, egui::TextureOptions::NEAREST);
+        let small = blurred_thumbnail(capture, BLUR_FACTOR);
+        let blurred_image = egui::ColorImage::from_rgba_unmultiplied(
+            [small.width() as usize, small.height() as usize],
+            small.as_raw(),
+        );
+        let blurred = ctx.load_texture("blurred", blurred_image, egui::TextureOptions::LINEAR);
+        self.capture = Some(Capture {
+            texture,
+            blurred,
+            size,
+        });
+    }
+
+    /// Plays the close animation (with a copy flash when `flash`), then hides.
+    pub fn close(&mut self, flash: bool) {
+        if self.visible {
+            self.state.begin_close(flash);
+            self.window.request_redraw();
+        }
     }
 
     /// Hides the window and frees the capture texture.
@@ -266,14 +322,26 @@ impl OverlayWindow {
         let window = self.window.inner_size();
         let mode = self.mode;
         self.egui.run(&self.window, |ui| {
-            if let Some((texture, size)) = capture {
-                let view = [size[0].min(window.width), size[1].min(window.height)];
-                outcome = overlay_ui(ui, state, texture, *size, view, mode);
+            if let Some(c) = capture {
+                let view = OverlayView {
+                    capture: &c.texture,
+                    blurred: &c.blurred,
+                    image_size: c.size,
+                    view_px: [c.size[0].min(window.width), c.size[1].min(window.height)],
+                    mode,
+                };
+                outcome = overlay_ui(ui, state, &view);
             }
         });
         self.egui.paint(&self.window);
         if let Err(e) = self.gl_surface.swap_buffers(&self.gl_context) {
             log::error!("swapping buffers: {e}");
+        }
+        if self.visible && self.state.close_finished() {
+            self.hide();
+        } else if self.visible && self.egui.egui_ctx.has_requested_repaint() {
+            // An animation is running: keep drawing until it settles.
+            self.window.request_redraw();
         }
         outcome
     }

@@ -331,6 +331,15 @@ pub fn ask_yes_no(title: &str, text: &str) -> bool {
     answer == IDYES
 }
 
+/// Segoe UI Semibold (or Segoe UI) from the Windows fonts folder, for the
+/// overlay's text; `None` falls back to egui's built-in font.
+pub fn ui_font() -> Option<Vec<u8>> {
+    let fonts = std::path::PathBuf::from(std::env::var_os("WINDIR")?).join("Fonts");
+    ["seguisb.ttf", "segoeui.ttf"]
+        .iter()
+        .find_map(|name| std::fs::read(fonts.join(name)).ok())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

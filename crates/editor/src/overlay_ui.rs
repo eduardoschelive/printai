@@ -1,32 +1,48 @@
 //! The overlay's UI for one frame: frozen capture, dimming, the capture-mode
-//! bar, the selection, hints, and the confirm/cancel toolbar. Independent of
-//! windows and GPU so it can be tested headless.
+//! bar, the selection, hints, and the confirm/cancel toolbar, with the open,
+//! switch and close animations. Independent of windows and GPU so it can be
+//! tested headless.
 
+use crate::anim::{Tween, progress};
 use crate::geometry::{PxRect, points_to_image_px, selection_rect};
+use egui::epaint::{RectShape, Shadow};
 use egui::{
-    Align2, Color32, CornerRadius, CursorIcon, FontId, Key, PointerButton, Pos2, Rect, Stroke,
-    StrokeKind, TextureHandle, pos2, vec2,
+    Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Key, Painter, PointerButton, Pos2, Rect,
+    Shape, Stroke, StrokeKind, TextureHandle, Vec2, lerp, pos2, vec2,
 };
 
-const DIM: Color32 = Color32::from_black_alpha(120);
-const BORDER: Stroke = Stroke {
-    width: 1.0,
-    color: Color32::WHITE,
-};
-const SCREEN_BORDER: Stroke = Stroke {
-    width: 2.0,
-    color: Color32::from_rgb(45, 127, 249),
-};
-const PANEL: Color32 = Color32::from_rgba_premultiplied(24, 24, 24, 230);
-const PANEL_HOVER: Color32 = Color32::from_rgba_premultiplied(60, 60, 60, 240);
-const ACTIVE: Color32 = Color32::from_rgb(45, 127, 249);
-const CONFIRM: Color32 = Color32::from_rgb(80, 200, 120);
-const CANCEL: Color32 = Color32::from_rgb(235, 90, 90);
+// Palette.
+const ACCENT: Color32 = Color32::from_rgb(139, 92, 246);
+const ACCENT_LIGHT: Color32 = Color32::from_rgb(167, 139, 250);
+const DIM: Color32 = Color32::from_rgba_premultiplied(8, 6, 14, 133);
+const GLASS_TINT: Color32 = Color32::from_rgba_premultiplied(13, 12, 18, 148);
+const GLASS_BORDER: Color32 = Color32::from_rgba_premultiplied(23, 23, 23, 23);
+const HOVER: Color32 = Color32::from_rgba_premultiplied(26, 26, 26, 26);
+const TEXT: Color32 = Color32::from_rgb(236, 233, 245);
+const TEXT_MUTED: Color32 = Color32::from_rgb(200, 195, 215);
+const CONFIRM: Color32 = Color32::from_rgb(74, 222, 128);
+const CANCEL: Color32 = Color32::from_rgb(248, 113, 113);
+
+// Layout, in points.
 const BUTTON: f32 = 32.0;
 const GAP: f32 = 6.0;
 const MARGIN: f32 = 8.0;
 const MODE_BAR_TOP: f32 = 16.0;
-const MODE_BUTTON_WIDTH: f32 = 104.0;
+const MODE_BUTTON_WIDTH: f32 = 116.0;
+const BAR_PADDING: f32 = 4.0;
+const PANEL_RADIUS: u8 = 12;
+const BUTTON_RADIUS: u8 = 8;
+const ICON: f32 = 14.0;
+
+// Timing, in seconds.
+const OPEN_TIME: f32 = 0.16;
+const CLOSE_TIME: f32 = 0.14;
+const FLASH_TIME: f32 = 0.22;
+const SWITCH_TIME: f32 = 0.24;
+const MORPH_TIME: f32 = 0.2;
+const POP_TIME: f32 = 0.18;
+const HINT_TIME: f32 = 0.15;
+const HOVER_TIME: f32 = 0.12;
 
 /// What a capture selects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -76,6 +92,18 @@ pub enum OverlayOutcome {
     ModeChanged(CaptureMode),
 }
 
+/// What one overlay frame shows.
+pub struct OverlayView<'a> {
+    /// The frozen capture of this monitor.
+    pub capture: &'a TextureHandle,
+    /// A small blurred copy of it, drawn behind the glass panels.
+    pub blurred: &'a TextureHandle,
+    pub image_size: [u32; 2],
+    /// The top-left part of the capture the window shows at 1:1.
+    pub view_px: [u32; 2],
+    pub mode: CaptureMode,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ToolbarButton {
     Cancel,
@@ -98,6 +126,10 @@ impl Toolbar {
         } else {
             None
         }
+    }
+
+    fn panel(&self) -> Rect {
+        self.cancel.union(self.confirm).expand(BAR_PADDING)
     }
 }
 
@@ -144,6 +176,10 @@ fn mode_bar_hit(screen: Rect, p: Pos2) -> Option<CaptureMode> {
         .map(|(mode, _)| mode)
 }
 
+fn mode_button(screen: Rect, mode: CaptureMode) -> Rect {
+    mode_bar(screen)[mode as usize].1
+}
+
 /// The line under the mode bar telling the user what to do next.
 pub fn hint(mode: CaptureMode, has_selection: bool) -> &'static str {
     match (mode, has_selection) {
@@ -169,7 +205,27 @@ enum Pressed {
     Mode(CaptureMode),
 }
 
-/// The selection in progress, in window points.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Closing {
+    /// Set on the first closing frame.
+    start: Option<f64>,
+    /// Flash the selection (it was copied) before fading out.
+    flash: bool,
+    finished: bool,
+}
+
+/// Animation state; survives mode switches, reset when the overlay opens.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct Anim {
+    opened_at: Option<f64>,
+    closing: Option<Closing>,
+    pill: Option<Tween<Rect>>,
+    highlight: Option<Tween<Rect>>,
+    tools_since: Option<f64>,
+    hint: Option<(&'static str, f64)>,
+}
+
+/// The selection in progress (window points) plus animation state.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct SelectionState {
     drag_start: Option<Pos2>,
@@ -178,6 +234,7 @@ pub struct SelectionState {
     selected: Option<Selection>,
     /// The button the current press started on.
     pressed: Option<Pressed>,
+    anim: Anim,
 }
 
 impl SelectionState {
@@ -193,6 +250,34 @@ impl SelectionState {
         self.selected.is_some()
     }
 
+    /// Drops the selection and any drag, keeping animations running.
+    pub fn clear_selection(&mut self) {
+        self.drag_start = None;
+        self.drag_now = None;
+        self.selected = None;
+        self.pressed = None;
+    }
+
+    /// Starts the close animation; input is ignored from now on.
+    pub fn begin_close(&mut self, flash: bool) {
+        if self.anim.closing.is_none() {
+            self.anim.closing = Some(Closing {
+                start: None,
+                flash,
+                finished: false,
+            });
+        }
+    }
+
+    pub fn is_closing(&self) -> bool {
+        self.anim.closing.is_some()
+    }
+
+    /// The close animation has played to the end; hide the window.
+    pub fn close_finished(&self) -> bool {
+        self.anim.closing.is_some_and(|c| c.finished)
+    }
+
     fn outcome(&self) -> Option<OverlayOutcome> {
         match self.selected? {
             Selection::Region(_, px) => Some(OverlayOutcome::Selected(px)),
@@ -203,26 +288,49 @@ impl SelectionState {
 
 /// Draws one overlay frame and reports what the user did.
 ///
-/// The window shows the top-left `view_px` pixels of the `image_size` capture
-/// at 1:1 (the window may be slightly smaller than the monitor).
-///
 /// - Area: left drag selects; a stray click keeps the previous selection.
 /// - Screen: a click selects this whole monitor.
 /// - All screens: a click selects every monitor.
 ///
 /// A selection waits for confirm: the ✓ button or Enter returns `Selected` /
 /// `SelectedAll`; ✕, Esc or right click returns `Cancelled`. The mode bar or
-/// keys 1/2/3 return `ModeChanged`.
+/// keys 1/2/3 return `ModeChanged`. After `begin_close` input is ignored and
+/// the close animation plays until `close_finished`.
 pub fn overlay_ui(
     ui: &mut egui::Ui,
     state: &mut SelectionState,
-    background: &TextureHandle,
-    image_size: [u32; 2],
-    view_px: [u32; 2],
-    mode: CaptureMode,
+    view: &OverlayView,
 ) -> Option<OverlayOutcome> {
     let screen = ui.ctx().content_rect();
-    let input = ui.ctx().input(|i| Input {
+    let now = ui.ctx().input(|i| i.time);
+    let input = if state.is_closing() {
+        Input::default()
+    } else {
+        read_input(ui.ctx())
+    };
+
+    let outcome = handle_input(state, &input, screen, view);
+    let animating = paint(ui, state, &input, screen, view, now);
+    if animating {
+        ui.ctx().request_repaint();
+    }
+    outcome
+}
+
+#[derive(Default)]
+struct Input {
+    escape: bool,
+    enter: bool,
+    mode_key: Option<CaptureMode>,
+    right_click: bool,
+    pressed: bool,
+    released: bool,
+    pos: Option<Pos2>,
+    hover: Option<Pos2>,
+}
+
+fn read_input(ctx: &egui::Context) -> Input {
+    ctx.input(|i| Input {
         escape: i.key_pressed(Key::Escape),
         enter: i.key_pressed(Key::Enter),
         mode_key: [Key::Num1, Key::Num2, Key::Num3]
@@ -234,27 +342,7 @@ pub fn overlay_ui(
         released: i.pointer.button_released(PointerButton::Primary),
         pos: i.pointer.latest_pos(),
         hover: i.pointer.hover_pos(),
-    });
-
-    if let Some(outcome) = handle_input(state, &input, screen, image_size, view_px, mode) {
-        return Some(outcome);
-    }
-
-    paint(
-        ui, state, &input, screen, background, image_size, view_px, mode,
-    );
-    None
-}
-
-struct Input {
-    escape: bool,
-    enter: bool,
-    mode_key: Option<CaptureMode>,
-    right_click: bool,
-    pressed: bool,
-    released: bool,
-    pos: Option<Pos2>,
-    hover: Option<Pos2>,
+    })
 }
 
 /// Points → capture pixels through the 1:1 view.
@@ -276,22 +364,19 @@ fn handle_input(
     state: &mut SelectionState,
     input: &Input,
     screen: Rect,
-    image_size: [u32; 2],
-    view_px: [u32; 2],
-    mode: CaptureMode,
+    view: &OverlayView,
 ) -> Option<OverlayOutcome> {
     if input.escape || input.right_click {
-        *state = SelectionState::default();
+        state.clear_selection();
         return Some(OverlayOutcome::Cancelled);
     }
     if let Some(new_mode) = input.mode_key {
-        *state = SelectionState::default();
+        state.clear_selection();
         return Some(OverlayOutcome::ModeChanged(new_mode));
     }
     if input.enter
         && let Some(outcome) = state.outcome()
     {
-        *state = SelectionState::default();
         return Some(outcome);
     }
 
@@ -317,27 +402,28 @@ fn handle_input(
     match state.pressed.take() {
         Some(Pressed::Mode(m)) => {
             if input.pos.and_then(|p| mode_bar_hit(screen, p)) == Some(m) {
-                *state = SelectionState::default();
+                state.clear_selection();
                 return Some(OverlayOutcome::ModeChanged(m));
             }
         }
         Some(Pressed::Toolbar(button)) => {
             if bar.zip(input.pos).and_then(|(b, p)| b.hit(p)) == Some(button) {
-                let outcome = match button {
+                return match button {
                     ToolbarButton::Confirm => state.outcome(),
-                    ToolbarButton::Cancel => Some(OverlayOutcome::Cancelled),
+                    ToolbarButton::Cancel => {
+                        state.clear_selection();
+                        Some(OverlayOutcome::Cancelled)
+                    }
                 };
-                *state = SelectionState::default();
-                return outcome;
             }
         }
-        None => match mode {
+        None => match view.mode {
             CaptureMode::Area => {
                 if let (Some(a), Some(b)) = (start, end)
                     && let Some(px) = selection_rect(
-                        to_px(a, screen, view_px),
-                        to_px(b, screen, view_px),
-                        image_size,
+                        to_px(a, screen, view.view_px),
+                        to_px(b, screen, view.view_px),
+                        view.image_size,
                     )
                 {
                     state.selected = Some(Selection::Region(Rect::from_two_pos(a, b), px));
@@ -347,8 +433,8 @@ fn handle_input(
                 let full = PxRect {
                     x: 0,
                     y: 0,
-                    w: image_size[0],
-                    h: image_size[1],
+                    w: view.image_size[0],
+                    h: view.image_size[1],
                 };
                 state.selected = Some(Selection::Region(screen, full));
             }
@@ -359,184 +445,485 @@ fn handle_input(
     None
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Draws the frame; returns whether an animation is still running.
 fn paint(
     ui: &egui::Ui,
-    state: &SelectionState,
+    state: &mut SelectionState,
     input: &Input,
     screen: Rect,
-    background: &TextureHandle,
-    image_size: [u32; 2],
-    view_px: [u32; 2],
-    mode: CaptureMode,
-) {
+    view: &OverlayView,
+    now: f64,
+) -> bool {
+    let ctx = ui.ctx();
     let painter = ui.painter();
-    let uv = Rect::from_min_max(
-        pos2(0.0, 0.0),
-        pos2(
-            view_px[0] as f32 / image_size[0] as f32,
-            view_px[1] as f32 / image_size[1] as f32,
-        ),
-    );
-    painter.image(background.id(), screen, uv, Color32::WHITE);
+    let mut animating = false;
 
-    let dragging = state.drag_start.is_some() && state.pressed.is_none();
-    match mode {
-        CaptureMode::Area => {
-            // While dragging show the drag; otherwise the selection waiting for confirm.
-            let shown = match (state.drag_start, state.drag_now) {
-                (Some(a), Some(b)) if dragging => Some((
-                    Rect::from_two_pos(a, b),
-                    selection_rect(
-                        to_px(a, screen, view_px),
-                        to_px(b, screen, view_px),
-                        image_size,
-                    ),
-                )),
-                _ => match state.selected {
-                    Some(Selection::Region(rect, px)) => Some((rect, Some(px))),
-                    _ => None,
-                },
-            };
-            paint_region(painter, screen, shown);
+    // Opening / closing envelope.
+    let opened_at = *state.anim.opened_at.get_or_insert(now);
+    let open = progress(opened_at, now, OPEN_TIME);
+    animating |= open < 1.0;
+    let mut fade = open;
+    let mut flash = 0.0;
+    if let Some(closing) = state.anim.closing.as_mut() {
+        let start = *closing.start.get_or_insert(now);
+        let close = progress(start, now, CLOSE_TIME);
+        fade *= 1.0 - close;
+        if closing.flash {
+            flash = 1.0 - ((now - start) as f32 / FLASH_TIME).clamp(0.0, 1.0);
         }
-        CaptureMode::Screen => {
-            let highlighted = state.selected.is_some() || input.hover.is_some();
-            paint_whole_screen(painter, screen, highlighted);
-        }
-        CaptureMode::AllScreens => paint_whole_screen(painter, screen, true),
+        closing.finished = close >= 1.0 && flash <= 0.0;
+        animating |= !closing.finished;
     }
 
+    // The frozen capture: identical to the screen, so it never fades.
+    let view_uv = Rect::from_min_max(
+        pos2(0.0, 0.0),
+        pos2(
+            view.view_px[0] as f32 / view.image_size[0] as f32,
+            view.view_px[1] as f32 / view.image_size[1] as f32,
+        ),
+    );
+    painter.image(view.capture.id(), screen, view_uv, Color32::WHITE);
+
+    // What is highlighted, morphing between targets.
+    let dragging = state.drag_start.is_some() && state.pressed.is_none();
+    let nothing = Rect::from_center_size(screen.center(), Vec2::ZERO);
+    let (target, whole) = highlight_target(state, input, screen, view, dragging);
+    let highlight = state
+        .anim
+        .highlight
+        .get_or_insert_with(|| Tween::new(target.unwrap_or(nothing)));
+    if dragging {
+        highlight.snap(target.unwrap_or(nothing));
+    } else {
+        highlight.set(target.unwrap_or(nothing), now, MORPH_TIME);
+    }
+    animating |= highlight.is_animating(now);
+    let hole = highlight.value(now);
+    paint_dim(painter, screen, hole, fade);
+    if hole.area() >= 1.0 {
+        if whole {
+            let stroke = Stroke::new(2.0, ACCENT.gamma_multiply(fade));
+            painter.rect_stroke(hole, 0.0, stroke, StrokeKind::Inside);
+        } else {
+            let stroke = Stroke::new(1.0, Color32::WHITE.gamma_multiply(fade));
+            painter.rect_stroke(hole, 0.0, stroke, StrokeKind::Outside);
+            paint_size_label(painter, state, view, screen, hole, dragging, fade);
+        }
+    }
+    if flash > 0.0 {
+        let area = if hole.area() >= 1.0 { hole } else { screen };
+        painter.rect_filled(area, 0.0, Color32::WHITE.gamma_multiply(0.55 * flash));
+    }
+
+    // Cursor.
     let bar = toolbar_for(state, screen);
     let hovered_tool = bar.zip(input.hover).and_then(|(b, p)| b.hit(p));
     let hovered_mode = input.hover.and_then(|p| mode_bar_hit(screen, p));
-    ui.ctx()
-        .set_cursor_icon(if hovered_tool.is_some() || hovered_mode.is_some() {
-            CursorIcon::PointingHand
-        } else if mode == CaptureMode::Area {
-            CursorIcon::Crosshair
-        } else {
-            CursorIcon::Default
-        });
+    ctx.set_cursor_icon(if hovered_tool.is_some() || hovered_mode.is_some() {
+        CursorIcon::PointingHand
+    } else if view.mode == CaptureMode::Area {
+        CursorIcon::Crosshair
+    } else {
+        CursorIcon::Default
+    });
 
-    paint_mode_bar(painter, screen, mode, hovered_mode);
-    if let Some(bar) = bar {
-        paint_toolbar(painter, bar, hovered_tool);
+    // Mode bar: slides down into place while opening; the pill slides between modes.
+    let drop = vec2(0.0, -8.0 * (1.0 - open));
+    let target_pill = mode_button(screen, view.mode);
+    let pill = state
+        .anim
+        .pill
+        .get_or_insert_with(|| Tween::new(target_pill));
+    pill.set(target_pill, now, SWITCH_TIME);
+    animating |= pill.is_animating(now);
+    let pill_rect = pill.value(now).translate(drop);
+    paint_mode_bar(
+        ctx,
+        painter,
+        screen,
+        view,
+        pill_rect,
+        hovered_mode,
+        drop,
+        fade,
+    );
+
+    // Toolbar pops in when a selection appears.
+    match (bar, state.anim.tools_since) {
+        (Some(_), None) => state.anim.tools_since = Some(now),
+        (None, Some(_)) => state.anim.tools_since = None,
+        _ => {}
     }
+    if let (Some(bar), Some(since)) = (bar, state.anim.tools_since) {
+        let pop = progress(since, now, POP_TIME);
+        animating |= pop < 1.0;
+        paint_toolbar(ctx, painter, screen, view, bar, hovered_tool, pop, fade);
+    }
+
+    // Hint fades in whenever its text changes.
     if !dragging {
-        paint_hint(painter, screen, hint(mode, state.has_selection()));
+        let text = hint(view.mode, state.has_selection());
+        let since = match state.anim.hint {
+            Some((current, since)) if current == text => since,
+            _ => {
+                state.anim.hint = Some((text, now));
+                now
+            }
+        };
+        let appear = progress(since, now, HINT_TIME);
+        animating |= appear < 1.0;
+        paint_hint(painter, screen, view, text, drop, fade * appear);
+    }
+
+    animating
+}
+
+/// The rectangle to keep undimmed, and whether it is a whole monitor.
+fn highlight_target(
+    state: &SelectionState,
+    input: &Input,
+    screen: Rect,
+    view: &OverlayView,
+    dragging: bool,
+) -> (Option<Rect>, bool) {
+    match view.mode {
+        CaptureMode::Area => {
+            let rect = match (state.drag_start, state.drag_now) {
+                (Some(a), Some(b)) if dragging => Some(Rect::from_two_pos(a, b)),
+                _ => match state.selected {
+                    Some(Selection::Region(rect, _)) => Some(rect),
+                    _ => None,
+                },
+            };
+            (rect, false)
+        }
+        CaptureMode::Screen => {
+            let on = state.selected.is_some() || input.hover.is_some();
+            (on.then_some(screen), true)
+        }
+        CaptureMode::AllScreens => (Some(screen), true),
     }
 }
 
-fn paint_region(painter: &egui::Painter, screen: Rect, selection: Option<(Rect, Option<PxRect>)>) {
-    let Some((sel, px)) = selection else {
-        painter.rect_filled(screen, 0.0, DIM);
+/// Dims everything except `hole`, with four bands.
+fn paint_dim(painter: &Painter, screen: Rect, hole: Rect, fade: f32) {
+    let dim = DIM.gamma_multiply(fade);
+    if hole.area() < 1.0 {
+        painter.rect_filled(screen, 0.0, dim);
         return;
-    };
-    // Dim everything around the selection with four bands.
+    }
     let bands = [
-        Rect::from_min_max(screen.min, pos2(screen.max.x, sel.min.y)),
-        Rect::from_min_max(pos2(screen.min.x, sel.max.y), screen.max),
-        Rect::from_min_max(pos2(screen.min.x, sel.min.y), pos2(sel.min.x, sel.max.y)),
-        Rect::from_min_max(pos2(sel.max.x, sel.min.y), pos2(screen.max.x, sel.max.y)),
+        Rect::from_min_max(screen.min, pos2(screen.max.x, hole.min.y)),
+        Rect::from_min_max(pos2(screen.min.x, hole.max.y), screen.max),
+        Rect::from_min_max(pos2(screen.min.x, hole.min.y), pos2(hole.min.x, hole.max.y)),
+        Rect::from_min_max(pos2(hole.max.x, hole.min.y), pos2(screen.max.x, hole.max.y)),
     ];
     for band in bands {
-        painter.rect_filled(band, 0.0, DIM);
-    }
-    painter.rect_stroke(sel, 0.0, BORDER, StrokeKind::Outside);
-
-    if let Some(px) = px {
-        let label = format!("{} × {}", px.w, px.h);
-        // Above the selection, or inside it when there is no room on top.
-        let (anchor, at) = if sel.min.y - screen.min.y > 20.0 {
-            (Align2::LEFT_BOTTOM, sel.left_top() + vec2(0.0, -4.0))
-        } else {
-            (Align2::LEFT_TOP, sel.left_top() + vec2(4.0, 4.0))
-        };
-        painter.text(
-            at,
-            anchor,
-            label,
-            FontId::proportional(13.0),
-            Color32::WHITE,
-        );
+        if band.is_positive() {
+            painter.rect_filled(band, 0.0, dim);
+        }
     }
 }
 
-fn paint_whole_screen(painter: &egui::Painter, screen: Rect, highlighted: bool) {
-    if highlighted {
-        painter.rect_stroke(screen, 0.0, SCREEN_BORDER, StrokeKind::Inside);
-    } else {
-        painter.rect_filled(screen, 0.0, DIM);
-    }
-}
-
-fn paint_mode_bar(
-    painter: &egui::Painter,
+fn paint_size_label(
+    painter: &Painter,
+    state: &SelectionState,
+    view: &OverlayView,
     screen: Rect,
-    current: CaptureMode,
-    hovered: Option<CaptureMode>,
+    hole: Rect,
+    dragging: bool,
+    fade: f32,
 ) {
-    let buttons = mode_bar(screen);
-    let whole = buttons[0].1.union(buttons[2].1).expand(3.0);
-    painter.rect_filled(whole, CornerRadius::same(9), PANEL);
+    let px = match (state.drag_start, state.drag_now, state.selected) {
+        (Some(a), Some(b), _) if dragging => selection_rect(
+            to_px(a, screen, view.view_px),
+            to_px(b, screen, view.view_px),
+            view.image_size,
+        ),
+        (_, _, Some(Selection::Region(_, px))) => Some(px),
+        _ => None,
+    };
+    let Some(px) = px else { return };
+    let (anchor, at) = if hole.min.y - screen.min.y > 20.0 {
+        (Align2::LEFT_BOTTOM, hole.left_top() + vec2(0.0, -5.0))
+    } else {
+        (Align2::LEFT_TOP, hole.left_top() + vec2(5.0, 5.0))
+    };
+    let text = format!("{} × {}", px.w, px.h);
+    painter.text(
+        at + vec2(0.0, 1.0),
+        anchor,
+        &text,
+        FontId::proportional(12.0),
+        Color32::from_black_alpha((160.0 * fade) as u8),
+    );
+    painter.text(
+        at,
+        anchor,
+        text,
+        FontId::proportional(12.0),
+        Color32::WHITE.gamma_multiply(fade),
+    );
+}
+
+/// A frosted panel: shadow, the blurred capture behind it, a dark tint and a
+/// faint border.
+fn glass(painter: &Painter, screen: Rect, view: &OverlayView, rect: Rect, radius: u8, fade: f32) {
+    let shadow = Shadow {
+        offset: [0, 8],
+        blur: 28,
+        spread: 0,
+        color: Color32::from_black_alpha((110.0 * fade) as u8),
+    };
+    painter.add(shadow.as_shape(rect, radius));
+    let to_uv = |p: Pos2| {
+        let t = (p - screen.min) / screen.size();
+        pos2(t.x * view_uv_max(view).x, t.y * view_uv_max(view).y)
+    };
+    let uv = Rect::from_min_max(to_uv(rect.min), to_uv(rect.max));
+    painter.add(
+        RectShape::filled(rect, radius, Color32::WHITE.gamma_multiply(fade))
+            .with_texture(view.blurred.id(), uv),
+    );
+    painter.rect_filled(rect, radius, GLASS_TINT.gamma_multiply(fade));
+    painter.rect_stroke(
+        rect,
+        radius,
+        Stroke::new(1.0, GLASS_BORDER.gamma_multiply(fade)),
+        StrokeKind::Inside,
+    );
+}
+
+fn view_uv_max(view: &OverlayView) -> Vec2 {
+    vec2(
+        view.view_px[0] as f32 / view.image_size[0] as f32,
+        view.view_px[1] as f32 / view.image_size[1] as f32,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_mode_bar(
+    ctx: &egui::Context,
+    painter: &Painter,
+    screen: Rect,
+    view: &OverlayView,
+    pill: Rect,
+    hovered: Option<CaptureMode>,
+    drop: Vec2,
+    fade: f32,
+) {
+    let buttons = mode_bar(screen).map(|(m, r)| (m, r.translate(drop)));
+    let panel = buttons[0].1.union(buttons[2].1).expand(BAR_PADDING);
+    glass(painter, screen, view, panel, PANEL_RADIUS, fade);
+
     for (mode, rect) in buttons {
-        let fill = if mode == current {
-            ACTIVE
-        } else if hovered == Some(mode) {
-            PANEL_HOVER
-        } else {
-            Color32::TRANSPARENT
-        };
-        painter.rect_filled(rect, CornerRadius::same(6), fill);
-        painter.text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            mode.label(),
-            FontId::proportional(14.0),
-            Color32::WHITE,
+        let hover = ctx.animate_bool_with_time(
+            Id::unique(("mode-hover", mode as usize)),
+            hovered == Some(mode),
+            HOVER_TIME,
+        );
+        if hover > 0.0 && mode != view.mode {
+            painter.rect_filled(rect, BUTTON_RADIUS, HOVER.gamma_multiply(hover * fade));
+        }
+    }
+    let glow = Shadow {
+        offset: [0, 4],
+        blur: 16,
+        spread: 0,
+        color: ACCENT.gamma_multiply(0.45 * fade),
+    };
+    painter.add(glow.as_shape(pill, BUTTON_RADIUS));
+    painter.rect_filled(pill, BUTTON_RADIUS, ACCENT.gamma_multiply(fade));
+    // A lighter top edge gives the pill some depth.
+    painter.rect_stroke(
+        pill,
+        BUTTON_RADIUS,
+        Stroke::new(1.0, ACCENT_LIGHT.gamma_multiply(0.6 * fade)),
+        StrokeKind::Inside,
+    );
+
+    for (mode, rect) in buttons {
+        let active = rect.intersect(pill).area() / rect.area();
+        let color = lerp_color(TEXT_MUTED, Color32::WHITE, active).gamma_multiply(fade);
+        let font = FontId::proportional(13.5);
+        let galley = painter.layout_no_wrap(mode.label().to_owned(), font, color);
+        let width = ICON + 7.0 + galley.size().x;
+        let left = rect.center().x - width / 2.0;
+        let icon =
+            Rect::from_center_size(pos2(left + ICON / 2.0, rect.center().y), vec2(ICON, ICON));
+        paint_mode_icon(painter, mode, icon, color);
+        painter.galley(
+            pos2(left + ICON + 7.0, rect.center().y - galley.size().y / 2.0),
+            galley,
+            color,
         );
     }
 }
 
-fn paint_toolbar(painter: &egui::Painter, bar: Toolbar, hovered: Option<ToolbarButton>) {
+fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |x: u8, y: u8| lerp(f32::from(x)..=f32::from(y), t).round() as u8;
+    Color32::from_rgba_premultiplied(
+        mix(a.r(), b.r()),
+        mix(a.g(), b.g()),
+        mix(a.b(), b.b()),
+        mix(a.a(), b.a()),
+    )
+}
+
+/// Line icons: a dashed rectangle, a monitor, two monitors.
+fn paint_mode_icon(painter: &Painter, mode: CaptureMode, r: Rect, color: Color32) {
+    let stroke = Stroke::new(1.5, color);
+    match mode {
+        CaptureMode::Area => {
+            let b = r.shrink2(vec2(0.5, 2.0));
+            let corners = [
+                b.left_top(),
+                b.right_top(),
+                b.right_bottom(),
+                b.left_bottom(),
+                b.left_top(),
+            ];
+            painter.extend(Shape::dashed_line(&corners, stroke, 2.5, 2.0));
+        }
+        CaptureMode::Screen => {
+            let display = Rect::from_min_max(
+                r.left_top() + vec2(0.0, 1.0),
+                pos2(r.right(), r.top() + 10.0),
+            );
+            painter.rect_stroke(display, 2.0, stroke, StrokeKind::Middle);
+            painter.line_segment(
+                [
+                    pos2(r.center().x, display.bottom()),
+                    pos2(r.center().x, r.bottom() - 0.5),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    pos2(r.center().x - 3.5, r.bottom() - 0.5),
+                    pos2(r.center().x + 3.5, r.bottom() - 0.5),
+                ],
+                stroke,
+            );
+        }
+        CaptureMode::AllScreens => {
+            let small = Rect::from_min_max(
+                pos2(r.left(), r.top() + 4.0),
+                pos2(r.left() + 5.5, r.top() + 9.0),
+            );
+            let big = Rect::from_min_max(
+                pos2(r.left() + 7.0, r.top() + 2.0),
+                pos2(r.right(), r.top() + 9.5),
+            );
+            painter.rect_stroke(small, 1.5, stroke, StrokeKind::Middle);
+            painter.rect_stroke(big, 1.5, stroke, StrokeKind::Middle);
+            painter.line_segment(
+                [
+                    pos2(r.left() + 1.0, r.bottom() - 1.0),
+                    pos2(r.right() - 1.0, r.bottom() - 1.0),
+                ],
+                stroke,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_toolbar(
+    ctx: &egui::Context,
+    painter: &Painter,
+    screen: Rect,
+    view: &OverlayView,
+    bar: Toolbar,
+    hovered: Option<ToolbarButton>,
+    pop: f32,
+    fade: f32,
+) {
+    // Grow from 85% around the corner nearest the selection.
+    let anchor = bar.panel().right_top();
+    let scale = lerp(0.85..=1.0, pop);
+    let grow = |r: Rect| {
+        Rect::from_min_max(
+            anchor + (r.min - anchor) * scale,
+            anchor + (r.max - anchor) * scale,
+        )
+    };
+    let alpha = fade * pop;
+    glass(
+        painter,
+        screen,
+        view,
+        grow(bar.panel()),
+        PANEL_RADIUS,
+        alpha,
+    );
     for (rect, button) in [
         (bar.cancel, ToolbarButton::Cancel),
         (bar.confirm, ToolbarButton::Confirm),
     ] {
-        let fill = if hovered == Some(button) {
-            PANEL_HOVER
-        } else {
-            PANEL
-        };
-        painter.rect_filled(rect, CornerRadius::same(6), fill);
+        let rect = grow(rect);
+        let hover = ctx.animate_bool_with_time(
+            Id::unique(("tool-hover", button as usize)),
+            hovered == Some(button),
+            HOVER_TIME,
+        );
+        if hover > 0.0 {
+            painter.rect_filled(rect, BUTTON_RADIUS, HOVER.gamma_multiply(hover * alpha));
+        }
         let c = rect.center();
-        let r = BUTTON * 0.22;
+        let r = BUTTON * 0.2 * scale;
         match button {
             ToolbarButton::Cancel => {
-                let stroke = Stroke::new(2.5, CANCEL);
+                let stroke = Stroke::new(2.0, CANCEL.gamma_multiply(alpha));
                 painter.line_segment([c + vec2(-r, -r), c + vec2(r, r)], stroke);
                 painter.line_segment([c + vec2(-r, r), c + vec2(r, -r)], stroke);
             }
             ToolbarButton::Confirm => {
-                let stroke = Stroke::new(2.5, CONFIRM);
-                let corner = c + vec2(-r * 0.25, r * 0.75);
-                painter.line_segment([c + vec2(-r, 0.0), corner], stroke);
-                painter.line_segment([corner, c + vec2(r, -r * 0.8)], stroke);
+                let stroke = Stroke::new(2.2, CONFIRM.gamma_multiply(alpha));
+                let corner = c + vec2(-r * 0.25, r * 0.8);
+                painter.line_segment([c + vec2(-r * 1.05, 0.0), corner], stroke);
+                painter.line_segment([corner, c + vec2(r * 1.1, -r * 0.85)], stroke);
             }
         }
     }
 }
 
-/// A small pill under the mode bar explaining what to do next.
-fn paint_hint(painter: &egui::Painter, screen: Rect, text: &str) {
-    let galley =
-        painter.layout_no_wrap(text.to_owned(), FontId::proportional(14.0), Color32::WHITE);
-    let top = screen.min.y + MODE_BAR_TOP + BUTTON + 12.0;
-    let size = galley.size() + vec2(24.0, 12.0);
-    let pill = Rect::from_min_size(pos2(screen.center().x - size.x / 2.0, top), size);
-    painter.rect_filled(pill, CornerRadius::same(255), PANEL);
-    painter.galley(pill.center() - galley.size() / 2.0, galley, Color32::WHITE);
+/// A small frosted pill under the mode bar explaining what to do next.
+fn paint_hint(
+    painter: &Painter,
+    screen: Rect,
+    view: &OverlayView,
+    text: &str,
+    drop: Vec2,
+    fade: f32,
+) {
+    if fade <= 0.0 {
+        return;
+    }
+    let galley = painter.layout_no_wrap(
+        text.to_owned(),
+        FontId::proportional(12.5),
+        TEXT.gamma_multiply(fade),
+    );
+    let top = screen.min.y + MODE_BAR_TOP + BUTTON + BAR_PADDING + 10.0;
+    let size = galley.size() + vec2(26.0, 12.0);
+    let pill =
+        Rect::from_min_size(pos2(screen.center().x - size.x / 2.0, top), size).translate(drop);
+    glass(
+        painter,
+        screen,
+        view,
+        pill,
+        CornerRadius::same(255).nw,
+        fade,
+    );
+    painter.galley(
+        pill.center() - galley.size() / 2.0,
+        galley,
+        TEXT.gamma_multiply(fade),
+    );
 }
 
 #[cfg(test)]
@@ -553,6 +940,9 @@ mod tests {
         screen: egui::Vec2,
         view: [u32; 2],
         mode: CaptureMode,
+        /// Input time of the next frame; `None` lets egui pick.
+        time: Option<f64>,
+        repaint_requested: bool,
     }
 
     impl Harness {
@@ -576,29 +966,40 @@ mod tests {
                 screen,
                 view,
                 mode: CaptureMode::Area,
+                time: None,
+                repaint_requested: false,
             }
         }
 
         fn frame(&mut self, events: Vec<Event>) -> Option<OverlayOutcome> {
             let input = RawInput {
                 screen_rect: Some(Rect::from_min_size(pos2(0., 0.), self.screen)),
+                time: self.time,
                 events,
                 ..Default::default()
             };
             let mut outcome = None;
-            self.ctx
-                .run_ui(input, |ui| {
-                    outcome = overlay_ui(
-                        ui,
-                        &mut self.state,
-                        &self.texture,
-                        IMAGE,
-                        self.view,
-                        self.mode,
-                    );
-                })
-                .drop_without_applying_deltas();
+            let view = OverlayView {
+                capture: &self.texture,
+                blurred: &self.texture,
+                image_size: IMAGE,
+                view_px: self.view,
+                mode: self.mode,
+            };
+            let output = self.ctx.run_ui(input, |ui| {
+                outcome = overlay_ui(ui, &mut self.state, &view);
+            });
+            self.repaint_requested = output
+                .viewport_output
+                .values()
+                .any(|v| v.repaint_delay.is_zero());
+            output.drop_without_applying_deltas();
             outcome
+        }
+
+        fn frame_at(&mut self, time: f64, events: Vec<Event>) -> Option<OverlayOutcome> {
+            self.time = Some(time);
+            self.frame(events)
         }
     }
 
@@ -677,6 +1078,47 @@ mod tests {
         let mut h = Harness::new();
         h.mode = mode;
         h
+    }
+
+    #[test]
+    fn opening_animates_then_settles() {
+        let mut h = Harness::new();
+        h.frame_at(10.0, vec![]);
+        assert!(h.repaint_requested);
+        // egui itself asks for one follow-up frame; after that it must go idle.
+        h.frame_at(11.0, vec![]);
+        h.frame_at(12.0, vec![]);
+        assert!(!h.repaint_requested);
+    }
+
+    #[test]
+    fn closing_plays_then_finishes() {
+        let mut h = Harness::new();
+        h.frame_at(10.0, vec![]);
+        h.frame_at(11.0, vec![]);
+        h.state.begin_close(true);
+        h.frame_at(12.0, vec![]);
+        assert!(h.repaint_requested);
+        assert!(!h.state.close_finished());
+        h.frame_at(13.0, vec![]);
+        assert!(h.state.close_finished());
+    }
+
+    #[test]
+    fn input_is_ignored_while_closing() {
+        let mut h = Harness::new();
+        h.frame_at(10.0, vec![]);
+        h.state.begin_close(false);
+        assert_eq!(h.frame_at(10.01, vec![key(Key::Escape)]), None);
+        assert_eq!(h.frame_at(10.02, vec![key(Key::Num2)]), None);
+    }
+
+    #[test]
+    fn switching_mode_keeps_the_overlay_state_but_drops_the_selection() {
+        let mut h = Harness::new();
+        select(&mut h);
+        h.state.clear_selection();
+        assert_eq!(h.state.selected(), None);
     }
 
     #[test]

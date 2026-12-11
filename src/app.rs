@@ -99,12 +99,22 @@ pub fn assign_captures(
     assigned
 }
 
+/// Which overlays flash (a copy happened) as they close.
+#[derive(Clone, Copy)]
+enum Flash {
+    None,
+    One(usize),
+    All,
+}
+
 pub struct App {
     proxy: EventLoopProxy<AppEvent>,
     config: Config,
     config_path: Option<PathBuf>,
     tray: Option<tray::Tray>,
     overlays: Vec<OverlayWindow>,
+    /// The UI font file, loaded once and shared by every overlay.
+    font: Option<Vec<u8>>,
     /// While a selection is open: the capture shown on each overlay, by index.
     session: Option<Vec<Option<RgbaImage>>>,
     started: bool,
@@ -122,6 +132,7 @@ impl App {
             config_path,
             tray: None,
             overlays: Vec::new(),
+            font: platform::ui_font(),
             session: None,
             started: false,
         }
@@ -130,7 +141,7 @@ impl App {
     fn build_overlays(&mut self, event_loop: &ActiveEventLoop) {
         self.overlays.clear();
         for monitor in event_loop.available_monitors() {
-            match OverlayWindow::new(event_loop, monitor) {
+            match OverlayWindow::new(event_loop, monitor, self.font.as_deref()) {
                 Ok(overlay) => {
                     platform::tweak_overlay(overlay.window());
                     self.overlays.push(overlay);
@@ -265,11 +276,16 @@ impl App {
         log::info!("recaptured in {} ms", started.elapsed().as_millis());
     }
 
-    fn close_selection(&mut self) -> Option<Vec<Option<RgbaImage>>> {
-        for overlay in &mut self.overlays {
-            if overlay.is_visible() {
-                overlay.hide();
-            }
+    /// Fades the overlays out (flashing the ones `flash` picks, which were
+    /// copied) and returns the session's captures.
+    fn close_selection(&mut self, flash: Flash) -> Option<Vec<Option<RgbaImage>>> {
+        for (i, overlay) in self.overlays.iter_mut().enumerate() {
+            let flashes = match flash {
+                Flash::None => false,
+                Flash::One(index) => i == index,
+                Flash::All => true,
+            };
+            overlay.close(flashes);
         }
         self.session.take()
     }
@@ -292,7 +308,7 @@ impl App {
             .iter()
             .map(|o| (o.monitor_position().x, o.monitor_position().y))
             .collect();
-        let Some(captures) = self.close_selection() else {
+        let Some(captures) = self.close_selection(Flash::All) else {
             return;
         };
         let parts: Vec<((i32, i32), RgbaImage)> = positions
@@ -308,7 +324,7 @@ impl App {
 
     fn finish(&mut self, index: usize, rect: PxRect) {
         let capture = self
-            .close_selection()
+            .close_selection(Flash::One(index))
             .and_then(|mut captures| captures.get_mut(index).and_then(Option::take));
         let Some(capture) = capture else {
             log::error!("selection finished on a monitor without a capture");
@@ -451,7 +467,7 @@ impl ApplicationHandler<AppEvent> for App {
             return;
         };
         if matches!(event, WindowEvent::CloseRequested) {
-            self.close_selection();
+            self.close_selection(Flash::None);
             return;
         }
         match self.overlays[index].on_window_event(&event) {
@@ -459,7 +475,7 @@ impl ApplicationHandler<AppEvent> for App {
             Some(OverlayOutcome::SelectedAll) => self.finish_all(),
             Some(OverlayOutcome::ModeChanged(mode)) => self.set_mode(mode),
             Some(OverlayOutcome::Cancelled) => {
-                self.close_selection();
+                self.close_selection(Flash::None);
             }
             None => {}
         }
