@@ -10,14 +10,22 @@ Press **PrintScreen**: the screen freezes under a dimmed overlay. Pick a mode in
 | **Screen** | Click a monitor to capture all of it. |
 | **All screens** | Click to capture every monitor in one image, laid out as they are arranged; gaps between monitors are transparent. |
 
-After selecting, a toolbar appears:
+After selecting, an editing bar appears next to the selection:
 
-- **✓ or Enter** copies the selection to the clipboard.
-- **✕, Esc, or right click** cancels.
-- **PrintScreen again** while the overlay is open refreshes the frozen image and keeps your selection.
+| Button | Shortcut | What it does |
+|---|---|---|
+| Move | **V** | Drag the selection (drawings come along) |
+| Rectangle, Line, Arrow, Pen | **R**, **L**, **A**, **P** | Draw over the selection |
+| Color, Width | | Pick the color and stroke width for new drawings |
+| Undo, Redo | **Ctrl+Z**, **Ctrl+Y** / **Ctrl+Shift+Z** | Step through the drawings |
+| Cancel | **Esc**, right click | Close without copying |
+| Save | **Ctrl+S** | Save a PNG to `Pictures\Screenshots` (**Ctrl+Shift+S** asks where) |
+| Copy | **Enter**, **Ctrl+C** | Copy to the clipboard |
+
+A selection can span monitors. **PrintScreen again** while the overlay is open refreshes the frozen image and keeps your selection.
 
 - **Left click on the tray icon** does the same as PrintScreen.
-- **Right click on the tray icon** opens the menu: *Take screenshot*, *Also save to file* (also save a PNG), *Quit*.
+- **Right click on the tray icon** opens the menu: *Take screenshot*, *Quit*.
 - **Win+PrtSc and Alt+PrtSc** keep their normal Windows behavior.
 
 ## Build

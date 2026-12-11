@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Config {
-    pub save_to_file: bool,
     /// The user said no to turning off Snipping Tool's PrintScreen option.
     pub snipping_prompt_dismissed: bool,
     /// The last capture mode used; the overlay opens in it.
@@ -25,11 +24,6 @@ pub fn parse(text: &str) -> Config {
         };
         let value = value.trim();
         match key.trim() {
-            "save_to_file" => {
-                if let Ok(on) = value.parse() {
-                    config.save_to_file = on;
-                }
-            }
             "snipping_prompt_dismissed" => {
                 if let Ok(on) = value.parse() {
                     config.snipping_prompt_dismissed = on;
@@ -48,8 +42,7 @@ pub fn parse(text: &str) -> Config {
 
 pub fn render(config: &Config) -> String {
     format!(
-        "save_to_file = {}\nsnipping_prompt_dismissed = {}\ncapture_mode = {}\n",
-        config.save_to_file,
+        "snipping_prompt_dismissed = {}\ncapture_mode = {}\n",
         config.snipping_prompt_dismissed,
         config.capture_mode.key()
     )
@@ -103,7 +96,6 @@ mod tests {
     #[test]
     fn render_roundtrips_every_field() {
         let config = Config {
-            save_to_file: true,
             snipping_prompt_dismissed: true,
             capture_mode: CaptureMode::Screen,
         };
@@ -111,14 +103,14 @@ mod tests {
     }
 
     #[test]
-    fn parse_true() {
-        assert!(parse("save_to_file = true").save_to_file);
+    fn the_retired_save_to_file_key_is_ignored() {
+        assert_eq!(parse("save_to_file = true"), Config::default());
     }
 
     #[test]
     fn parse_ignores_junk() {
         assert_eq!(
-            parse("# x\n\nfoo = 1\nsave_to_file = banana"),
+            parse("# x\n\nfoo = 1\nsnipping_prompt_dismissed = banana"),
             Config::default()
         );
     }
@@ -128,7 +120,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sub/config.txt");
         let config = Config {
-            save_to_file: true,
+            snipping_prompt_dismissed: true,
             ..Config::default()
         };
         store(&path, &config).unwrap();

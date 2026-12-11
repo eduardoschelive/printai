@@ -17,6 +17,7 @@ chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
 dirs = "7.0.0"
 image = { version = "0.25", default-features = false, features = ["png"] }
 log = "0.4.35"
+rfd = "0.18.0"
 screenxoter_editor = { path = "crates/editor" }
 simplelog = "0.12.2"
 tray-icon = "0.28.0"

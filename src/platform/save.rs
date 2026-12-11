@@ -42,6 +42,26 @@ pub fn save_png(
     ))
 }
 
+/// Writes `img` as PNG to `path`, which the user picked in a Save As dialog
+/// (Windows' dialog already asked before replacing an existing file).
+pub fn save_png_to(img: &image::RgbaImage, path: &Path) -> std::io::Result<()> {
+    let file = std::fs::File::create(path)?;
+    img.write_to(&mut BufWriter::new(file), image::ImageFormat::Png)
+        .map_err(std::io::Error::other)
+}
+
+/// Shows the system Save As dialog for a PNG; blocks until it closes.
+pub fn ask_save_path(dir: Option<&Path>, file_name: &str) -> Option<PathBuf> {
+    let mut dialog = rfd::FileDialog::new()
+        .set_title("Save screenshot")
+        .set_file_name(file_name)
+        .add_filter("PNG image", &["png"]);
+    if let Some(dir) = dir {
+        dialog = dialog.set_directory(dir);
+    }
+    dialog.save_file()
+}
+
 /// `Pictures\Screenshots` on Windows.
 pub fn default_dir() -> Option<PathBuf> {
     dirs::picture_dir().map(|d| d.join("Screenshots"))
@@ -85,6 +105,14 @@ mod tests {
         let dir = tmp.path().join("a/b");
         let path = save_png(&img(), &dir, dt(2026, 12, 11, 14, 3, 9)).unwrap();
         assert!(path.is_file());
+        assert_eq!(image::open(&path).unwrap().to_rgba8(), img());
+    }
+
+    #[test]
+    fn save_as_writes_where_the_user_chose() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("chosen.png");
+        save_png_to(&img(), &path).unwrap();
         assert_eq!(image::open(&path).unwrap().to_rgba8(), img());
     }
 

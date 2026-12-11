@@ -4,7 +4,11 @@
 //! animations. Independent of windows and GPU so it can be tested headless.
 
 use crate::anim::{Tween, progress};
+use crate::annotation::{
+    Annotation, PALETTE, Shape as Drawn, Tool, WIDTHS, arrow_head, arrow_shaft_end,
+};
 use crate::desktop::{DeskRect, Desktop};
+use crate::edit_bar::{BarButton, EditBar, Popover, edit_bar, popover_layout, tooltip};
 use egui::epaint::{RectShape, Shadow};
 use egui::{
     Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Key, Painter, PointerButton, Pos2, Rect,
@@ -25,8 +29,6 @@ const CANCEL: Color32 = Color32::from_rgb(248, 113, 113);
 
 // Layout, in points.
 const BUTTON: f32 = 32.0;
-const GAP: f32 = 6.0;
-const MARGIN: f32 = 8.0;
 const MODE_BAR_TOP: f32 = 16.0;
 const MODE_BUTTON_WIDTH: f32 = 116.0;
 const BAR_PADDING: f32 = 4.0;
@@ -43,6 +45,8 @@ const SWITCH_TIME: f32 = 0.24;
 const POP_TIME: f32 = 0.18;
 const HINT_TIME: f32 = 0.15;
 const HOVER_TIME: f32 = 0.12;
+const TOOLTIP_DELAY: f64 = 0.35;
+const TOAST_HOLD: f32 = 0.9;
 
 /// What a capture selects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -81,10 +85,21 @@ impl CaptureMode {
     }
 }
 
+/// What to do with the finished selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    /// Copy to the clipboard.
+    Copy,
+    /// Save a PNG to the screenshots folder.
+    Save,
+    /// Ask where to save the PNG.
+    SaveAs,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverlayOutcome {
-    /// Copy this rectangle of the desktop.
-    Copy(DeskRect),
+    /// Export this rectangle of the desktop (with its drawings).
+    Finish(DeskRect, Action),
     Cancelled,
     /// The user picked another mode (already applied to the desktop).
     ModeChanged(CaptureMode),
@@ -103,56 +118,6 @@ pub struct OverlayView<'a> {
     /// corner in global physical pixels.
     pub monitor: usize,
     pub origin: Pos2,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ToolbarButton {
-    Cancel,
-    Confirm,
-}
-
-/// Where the confirm and cancel buttons go for a selection, in window points.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Toolbar {
-    pub cancel: Rect,
-    pub confirm: Rect,
-}
-
-impl Toolbar {
-    fn hit(&self, p: Pos2) -> Option<ToolbarButton> {
-        if self.confirm.contains(p) {
-            Some(ToolbarButton::Confirm)
-        } else if self.cancel.contains(p) {
-            Some(ToolbarButton::Cancel)
-        } else {
-            None
-        }
-    }
-
-    fn panel(&self) -> Rect {
-        self.cancel.union(self.confirm).expand(BAR_PADDING)
-    }
-}
-
-/// Places the toolbar right-aligned below the selection; above it when there
-/// is no room below; inside its bottom-right corner when neither fits. Always
-/// kept on screen.
-pub fn toolbar(sel: Rect, screen: Rect) -> Toolbar {
-    let width = BUTTON * 2.0 + GAP;
-    let top = if sel.max.y + MARGIN + BUTTON <= screen.max.y {
-        sel.max.y + MARGIN
-    } else if sel.min.y - MARGIN - BUTTON >= screen.min.y {
-        sel.min.y - MARGIN - BUTTON
-    } else {
-        sel.max.y - MARGIN - BUTTON
-    };
-    let top = top.clamp(screen.min.y, screen.max.y - BUTTON);
-    let right = sel.max.x.clamp(screen.min.x + width, screen.max.x);
-    let size = vec2(BUTTON, BUTTON);
-    Toolbar {
-        cancel: Rect::from_min_size(pos2(right - width, top), size),
-        confirm: Rect::from_min_size(pos2(right - BUTTON, top), size),
-    }
 }
 
 /// The mode buttons, centered at the top of the screen.
@@ -194,8 +159,12 @@ pub fn hint(mode: CaptureMode, has_selection: bool) -> &'static str {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Pressed {
-    Toolbar(ToolbarButton),
+    Bar(BarButton),
     Mode(CaptureMode),
+    Swatch(usize),
+    Width(usize),
+    /// A click outside an open popover, which only closes it.
+    Dismiss,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -204,30 +173,42 @@ struct Closing {
     start: Option<f64>,
     /// Flash the selection (it was copied) before fading out.
     flash: bool,
+    /// A message held on screen before fading out.
+    toast: Option<&'static str>,
     finished: bool,
 }
 
-/// One overlay's own state: the button a press started on and its
-/// animations. The selection itself lives in the shared `Desktop`.
+/// One overlay's own state: the button a press started on, its open
+/// popover, and its animations. The selection itself lives in the shared
+/// `Desktop`.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct OverlayState {
     pressed: Option<Pressed>,
-    /// A drag or move started on this monitor's window.
+    /// A drag, move or drawing started on this monitor's window.
     dragging_here: bool,
     opened_at: Option<f64>,
     closing: Option<Closing>,
     pill: Option<Tween<Rect>>,
+    tool_pill: Option<Tween<Rect>>,
     tools_since: Option<f64>,
     hint: Option<(&'static str, f64)>,
+    popover: Option<(Popover, f64)>,
+    hovered: Option<(BarButton, f64)>,
 }
 
 impl OverlayState {
     /// Starts the close animation; input is ignored from now on.
     pub fn begin_close(&mut self, flash: bool) {
+        self.begin_close_with(flash, None);
+    }
+
+    /// Closes after showing `toast` (e.g. "Saved") for a moment.
+    pub fn begin_close_with(&mut self, flash: bool, toast: Option<&'static str>) {
         if self.closing.is_none() {
             self.closing = Some(Closing {
                 start: None,
                 flash,
+                toast,
                 finished: false,
             });
         }
@@ -244,7 +225,7 @@ impl OverlayState {
 
     /// The window saw the primary button go up (or lost focus) on its own,
     /// outside egui, which drops a release once it has lost the pointer
-    /// position. Ends a drag or move that started on this window.
+    /// position. Ends a drag, move or drawing that started on this window.
     pub fn primary_released(&mut self, desk: &mut Desktop) {
         if self.dragging_here {
             self.dragging_here = false;
@@ -318,8 +299,11 @@ pub fn overlay_ui(
 #[derive(Default)]
 struct Input {
     escape: bool,
-    enter: bool,
     mode_key: Option<CaptureMode>,
+    tool_key: Option<Tool>,
+    undo: bool,
+    redo: bool,
+    action: Option<Action>,
     right_click: bool,
     pressed: bool,
     released: bool,
@@ -330,33 +314,68 @@ struct Input {
 }
 
 fn read_input(ctx: &egui::Context) -> Input {
-    ctx.input(|i| Input {
-        escape: i.key_pressed(Key::Escape),
-        enter: i.key_pressed(Key::Enter),
-        mode_key: [Key::Num1, Key::Num2, Key::Num3]
+    ctx.input(|i| {
+        let command = i.modifiers.command;
+        let plain = |key| !command && i.key_pressed(key);
+        let copy =
+            i.key_pressed(Key::Enter) || i.events.iter().any(|e| matches!(e, egui::Event::Copy));
+        let action = if copy {
+            Some(Action::Copy)
+        } else if command && i.key_pressed(Key::S) {
+            Some(if i.modifiers.shift {
+                Action::SaveAs
+            } else {
+                Action::Save
+            })
+        } else {
+            None
+        };
+        Input {
+            escape: i.key_pressed(Key::Escape),
+            mode_key: [Key::Num1, Key::Num2, Key::Num3]
+                .into_iter()
+                .position(&plain)
+                .map(|n| CaptureMode::ALL[n]),
+            tool_key: [
+                (Key::V, Tool::Move),
+                (Key::R, Tool::Rect),
+                (Key::L, Tool::Line),
+                (Key::A, Tool::Arrow),
+                (Key::P, Tool::Pen),
+            ]
             .into_iter()
-            .position(|k| i.key_pressed(k))
-            .map(|n| CaptureMode::ALL[n]),
-        right_click: i.pointer.button_pressed(PointerButton::Secondary),
-        pressed: i.pointer.button_pressed(PointerButton::Primary),
-        released: i.pointer.button_released(PointerButton::Primary),
-        pos: i.pointer.latest_pos(),
-        hover: i.pointer.hover_pos(),
-        pointer_event: i.events.iter().rev().find_map(|e| match e {
-            egui::Event::PointerMoved(p) => Some(Some(*p)),
-            egui::Event::PointerGone => Some(None),
-            _ => None,
-        }),
+            .find(|(k, _)| plain(*k))
+            .map(|(_, t)| t),
+            undo: command && !i.modifiers.shift && i.key_pressed(Key::Z),
+            redo: command
+                && ((i.modifiers.shift && i.key_pressed(Key::Z)) || i.key_pressed(Key::Y)),
+            action,
+            right_click: i.pointer.button_pressed(PointerButton::Secondary),
+            pressed: i.pointer.button_pressed(PointerButton::Primary),
+            released: i.pointer.button_released(PointerButton::Primary),
+            pos: i.pointer.latest_pos(),
+            hover: i.pointer.hover_pos(),
+            pointer_event: i.events.iter().rev().find_map(|e| match e {
+                egui::Event::PointerMoved(p) => Some(Some(*p)),
+                egui::Event::PointerGone => Some(None),
+                _ => None,
+            }),
+        }
     })
 }
 
-/// This monitor's toolbar, if the selection's toolbar is shown here.
-fn toolbar_here(desk: &Desktop, map: Mapping, view: &OverlayView) -> Option<Toolbar> {
+/// This monitor's editing bar, if the selection's bar is shown here.
+fn bar_here(desk: &Desktop, map: Mapping, view: &OverlayView) -> Option<EditBar> {
     if desk.is_dragging() || desk.toolbar_monitor() != Some(view.monitor) {
         return None;
     }
     let sel = map.rect_to_local(desk.selection()?);
-    Some(toolbar(sel.intersect(map.screen), map.screen))
+    Some(edit_bar(sel.intersect(map.screen), map.screen))
+}
+
+fn finish(desk: &Desktop, action: Action) -> Option<OverlayOutcome> {
+    desk.confirm()
+        .map(|rect| OverlayOutcome::Finish(rect, action))
 }
 
 fn handle_input(
@@ -366,6 +385,9 @@ fn handle_input(
     map: Mapping,
     view: &OverlayView,
 ) -> Option<OverlayOutcome> {
+    if input.escape && state.popover.take().is_some() {
+        return None;
+    }
     if input.escape || input.right_click {
         desk.clear();
         return Some(OverlayOutcome::Cancelled);
@@ -374,10 +396,22 @@ fn handle_input(
         desk.set_mode(mode);
         return Some(OverlayOutcome::ModeChanged(mode));
     }
-    if input.enter
-        && let Some(rect) = desk.confirm()
+    if let Some(tool) = input.tool_key
+        && desk.has_selection()
     {
-        return Some(OverlayOutcome::Copy(rect));
+        desk.set_tool(tool);
+        state.popover = None;
+    }
+    if input.undo {
+        desk.undo();
+    }
+    if input.redo {
+        desk.redo();
+    }
+    if let Some(action) = input.action
+        && let Some(outcome) = finish(desk, action)
+    {
+        return Some(outcome);
     }
 
     // Pointer position, in global pixels, only from real movement: a window
@@ -388,22 +422,43 @@ fn handle_input(
         desk.pointer_moved(view.monitor, update.map(|p| map.to_global(p)));
     }
 
-    let bar = toolbar_here(desk, map, view);
+    let bar = bar_here(desk, map, view);
+    let popover = state
+        .popover
+        .zip(bar.as_ref())
+        .map(|((kind, _), bar)| (kind, popover_layout(kind, bar, map.screen)));
     if input.pressed
         && let Some(p) = input.pos
     {
-        // The toolbar is drawn over the mode bar, so it wins where they overlap.
         let controls_here = desk.controls_monitor() == view.monitor;
-        state.pressed = bar
-            .and_then(|b| b.hit(p))
-            .map(Pressed::Toolbar)
-            .or_else(|| {
-                controls_here
-                    .then(|| mode_bar_hit(map.screen, p))
-                    .flatten()
-                    .map(Pressed::Mode)
-            });
-        if state.pressed.is_none() {
+        let item = popover.as_ref().and_then(|(kind, layout)| {
+            layout
+                .items
+                .iter()
+                .position(|r| r.contains(p))
+                .map(|i| (*kind, i))
+        });
+        state.pressed = match item {
+            Some((Popover::Color, i)) => Some(Pressed::Swatch(i)),
+            Some((Popover::Width, i)) => Some(Pressed::Width(i)),
+            None => bar
+                .as_ref()
+                .and_then(|b| b.hit(p))
+                .map(Pressed::Bar)
+                .or_else(|| {
+                    controls_here
+                        .then(|| mode_bar_hit(map.screen, p))
+                        .flatten()
+                        .map(Pressed::Mode)
+                })
+                .or_else(|| {
+                    popover
+                        .as_ref()
+                        .filter(|(_, layout)| !layout.panel.contains(p))
+                        .map(|_| Pressed::Dismiss)
+                }),
+        };
+        if state.pressed.is_none() && popover.is_none() {
             desk.press(map.to_global(p));
             state.dragging_here = desk.is_busy();
         }
@@ -412,22 +467,43 @@ fn handle_input(
     if !input.released {
         return None;
     }
+    let released_on = |hit: Option<Pressed>, pressed: Pressed| hit == Some(pressed);
     match state.pressed.take() {
+        Some(Pressed::Dismiss) => state.popover = None,
+        Some(Pressed::Swatch(i)) => {
+            let hit = popover.as_ref().zip(input.pos).and_then(|((_, l), p)| {
+                l.items
+                    .iter()
+                    .position(|r| r.contains(p))
+                    .map(Pressed::Swatch)
+            });
+            if released_on(hit, Pressed::Swatch(i)) {
+                desk.set_color(PALETTE[i]);
+                state.popover = None;
+            }
+        }
+        Some(Pressed::Width(i)) => {
+            let hit = popover.as_ref().zip(input.pos).and_then(|((_, l), p)| {
+                l.items
+                    .iter()
+                    .position(|r| r.contains(p))
+                    .map(Pressed::Width)
+            });
+            if released_on(hit, Pressed::Width(i)) {
+                desk.set_width(WIDTHS[i]);
+                state.popover = None;
+            }
+        }
         Some(Pressed::Mode(mode)) => {
             if input.pos.and_then(|p| mode_bar_hit(map.screen, p)) == Some(mode) {
                 desk.set_mode(mode);
                 return Some(OverlayOutcome::ModeChanged(mode));
             }
         }
-        Some(Pressed::Toolbar(button)) => {
-            if bar.zip(input.pos).and_then(|(b, p)| b.hit(p)) == Some(button) {
-                return match button {
-                    ToolbarButton::Confirm => desk.confirm().map(OverlayOutcome::Copy),
-                    ToolbarButton::Cancel => {
-                        desk.clear();
-                        Some(OverlayOutcome::Cancelled)
-                    }
-                };
+        Some(Pressed::Bar(button)) => {
+            let hit = bar.as_ref().zip(input.pos).and_then(|(b, p)| b.hit(p));
+            if hit == Some(button) {
+                return press_bar_button(state, desk, button);
             }
         }
         None => {
@@ -438,6 +514,37 @@ fn handle_input(
             }
             state.dragging_here = false;
         }
+    }
+    None
+}
+
+fn toggle(state: &mut OverlayState, kind: Popover) {
+    state.popover = match state.popover {
+        Some((open, _)) if open == kind => None,
+        _ => Some((kind, f64::NAN)),
+    };
+}
+
+fn press_bar_button(
+    state: &mut OverlayState,
+    desk: &mut Desktop,
+    button: BarButton,
+) -> Option<OverlayOutcome> {
+    match button {
+        BarButton::Tool(tool) => {
+            desk.set_tool(tool);
+            state.popover = None;
+        }
+        BarButton::Color => toggle(state, Popover::Color),
+        BarButton::Width => toggle(state, Popover::Width),
+        BarButton::Undo => desk.undo(),
+        BarButton::Redo => desk.redo(),
+        BarButton::Cancel => {
+            desk.clear();
+            return Some(OverlayOutcome::Cancelled);
+        }
+        BarButton::Save => return finish(desk, Action::Save),
+        BarButton::Copy => return finish(desk, Action::Copy),
     }
     None
 }
@@ -458,19 +565,28 @@ fn paint(
     let mode = desk.mode();
     let mut animating = false;
 
-    // Opening / closing envelope.
+    // Opening / closing envelope. A toast holds the overlay before it fades.
     let opened_at = *state.opened_at.get_or_insert(now);
     let open = progress(opened_at, now, OPEN_TIME);
     animating |= open < 1.0;
     let mut fade = open;
     let mut flash = 0.0;
+    let mut toast = None;
     if let Some(closing) = state.closing.as_mut() {
         let start = *closing.start.get_or_insert(now);
-        let close = progress(start, now, CLOSE_TIME);
+        let hold = if closing.toast.is_some() {
+            TOAST_HOLD
+        } else {
+            0.0
+        };
+        let close = progress(start + f64::from(hold), now, CLOSE_TIME);
         fade *= 1.0 - close;
         if closing.flash {
             flash = 1.0 - ((now - start) as f32 / FLASH_TIME).clamp(0.0, 1.0);
         }
+        toast = closing
+            .toast
+            .map(|text| (text, progress(start, now, POP_TIME) * (1.0 - close)));
         closing.finished = close >= 1.0 && flash <= 0.0;
         animating |= !closing.finished;
     }
@@ -505,8 +621,22 @@ fn paint(
             paint_frame(painter, screen, fade * lit);
         }
     }
+
+    // Drawings, clipped to the selection. They're part of the picture, so
+    // they don't fade while the overlay closes.
+    if let Some(sel) = desk.selection() {
+        let clip = map.rect_to_local(sel).intersect(screen);
+        if clip.is_positive() {
+            let clipped = painter.with_clip_rect(clip);
+            for annotation in desk.annotations().iter() {
+                paint_annotation(&clipped, map, annotation);
+            }
+        }
+    }
+
     if mode == CaptureMode::Area
         && desk.label_monitor() == Some(view.monitor)
+        && !desk.annotations().is_drawing()
         && let Some(rect) = desk.current_rect()
     {
         let size = DeskRect::covering(rect);
@@ -516,26 +646,44 @@ fn paint(
         painter.rect_filled(hole, 0.0, Color32::WHITE.gamma_multiply(0.55 * flash));
     }
 
-    // Cursor.
-    let bar = toolbar_here(desk, map, view);
-    let hovered_tool = bar.zip(input.hover).and_then(|(b, p)| b.hit(p));
+    // What the pointer is over.
+    let bar = bar_here(desk, map, view);
+    let popover = state
+        .popover
+        .zip(bar.as_ref())
+        .map(|((kind, _), bar)| (kind, popover_layout(kind, bar, screen)));
+    let over_popover = popover
+        .as_ref()
+        .zip(input.hover)
+        .is_some_and(|((_, l), p)| l.panel.contains(p));
+    let hovered_button = bar
+        .as_ref()
+        .zip(input.hover)
+        .and_then(|(b, p)| b.hit(p))
+        .filter(|_| !over_popover);
     let controls_here = desk.controls_monitor() == view.monitor;
     let hovered_mode = input
         .hover
-        .filter(|_| hovered_tool.is_none() && controls_here)
+        .filter(|_| hovered_button.is_none() && !over_popover && controls_here)
         .and_then(|p| mode_bar_hit(screen, p));
-    let over_selection = mode == CaptureMode::Area
-        && matches!((desk.selection(), input.hover),
-            (Some(sel), Some(p)) if sel.contains(map.to_global(p)));
-    ctx.set_cursor_icon(if hovered_tool.is_some() || hovered_mode.is_some() {
-        CursorIcon::PointingHand
-    } else if desk.is_moving() || (over_selection && !desk.is_dragging()) {
-        CursorIcon::Move
-    } else if mode == CaptureMode::Area {
-        CursorIcon::Crosshair
-    } else {
-        CursorIcon::Default
-    });
+    let over_selection = matches!((desk.selection(), input.hover),
+        (Some(sel), Some(p)) if sel.contains(map.to_global(p)));
+    let drawing_tool = desk.tool() != Tool::Move && desk.has_selection();
+    ctx.set_cursor_icon(
+        if hovered_button.is_some() || hovered_mode.is_some() || over_popover {
+            CursorIcon::PointingHand
+        } else if drawing_tool {
+            CursorIcon::Crosshair
+        } else if desk.is_moving()
+            || (mode == CaptureMode::Area && over_selection && !desk.is_dragging())
+        {
+            CursorIcon::Move
+        } else if mode == CaptureMode::Area {
+            CursorIcon::Crosshair
+        } else {
+            CursorIcon::Default
+        },
+    );
 
     // Mode bar: slides down into place while opening; the pill slides between modes.
     let drop = vec2(0.0, -8.0 * (1.0 - open));
@@ -558,20 +706,102 @@ fn paint(
         );
     }
 
-    // Toolbar pops in when a selection appears.
-    match (bar, state.tools_since) {
+    // The editing bar pops in when a selection appears.
+    match (&bar, state.tools_since) {
         (Some(_), None) => state.tools_since = Some(now),
-        (None, Some(_)) => state.tools_since = None,
+        (None, Some(_)) => {
+            state.tools_since = None;
+            state.popover = None;
+        }
         _ => {}
     }
-    if let (Some(bar), Some(since)) = (bar, state.tools_since) {
+    if let (Some(bar), Some(since)) = (&bar, state.tools_since) {
         let pop = progress(since, now, POP_TIME);
         animating |= pop < 1.0;
-        paint_toolbar(ctx, painter, screen, view, bar, hovered_tool, pop, fade);
+        let tool_target = bar.rect(BarButton::Tool(desk.tool())).unwrap_or(bar.panel);
+        let tool_pill = state
+            .tool_pill
+            .get_or_insert_with(|| Tween::new(tool_target));
+        if tool_pill.target().size() != tool_target.size() || pop < 1.0 {
+            tool_pill.snap(tool_target);
+        } else {
+            tool_pill.set(tool_target, now, SWITCH_TIME);
+        }
+        animating |= tool_pill.is_animating(now);
+        let bar_view = BarView {
+            desk,
+            hovered: hovered_button,
+            tool_pill: tool_pill.value(now),
+            pop,
+            fade,
+        };
+        paint_edit_bar(ctx, painter, screen, view, bar, &bar_view);
+
+        // The open popover grows out of its button.
+        if let Some((kind, layout)) = &popover {
+            if let Some((_, opened)) = state.popover.as_mut()
+                && opened.is_nan()
+            {
+                *opened = now;
+            }
+            let opened = state.popover.map_or(now, |(_, t)| t);
+            let grow = progress(opened, now, POP_TIME);
+            animating |= grow < 1.0;
+            let hovered_item = input
+                .hover
+                .and_then(|p| layout.items.iter().position(|r| r.contains(p)));
+            paint_popover(
+                painter,
+                screen,
+                view,
+                *kind,
+                layout,
+                desk,
+                hovered_item,
+                grow * fade,
+            );
+        }
+
+        // Tooltip after hovering a button for a moment.
+        let since = match (state.hovered, hovered_button) {
+            (Some((b, t)), Some(h)) if b == h => Some(t),
+            (_, Some(h)) => {
+                state.hovered = Some((h, now));
+                Some(now)
+            }
+            (_, None) => {
+                state.hovered = None;
+                None
+            }
+        };
+        if let (Some(button), Some(since)) = (hovered_button, since)
+            && popover.is_none()
+        {
+            let shown = now - since - TOOLTIP_DELAY;
+            if shown < 0.0 {
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(-shown));
+            } else {
+                let appear = progress(since + TOOLTIP_DELAY, now, HINT_TIME);
+                animating |= appear < 1.0;
+                if let Some(rect) = bar.rect(button) {
+                    paint_tooltip(
+                        painter,
+                        screen,
+                        view,
+                        bar,
+                        rect,
+                        tooltip(button),
+                        appear * fade,
+                    );
+                }
+            }
+        }
+    } else {
+        state.hovered = None;
     }
 
     // Hint fades in whenever its text changes.
-    if controls_here && !desk.is_dragging() {
+    if controls_here && !desk.is_busy() {
         let text = hint(mode, desk.has_selection());
         let since = match state.hint {
             Some((current, since)) if current == text => since,
@@ -583,6 +813,10 @@ fn paint(
         let appear = progress(since, now, HINT_TIME);
         animating |= appear < 1.0;
         paint_hint(painter, screen, view, text, drop, fade * appear);
+    }
+
+    if let Some((text, alpha)) = toast {
+        paint_toast(painter, screen, view, text, alpha);
     }
 
     animating
@@ -804,64 +1038,398 @@ fn paint_mode_icon(painter: &Painter, mode: CaptureMode, r: Rect, color: Color32
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn paint_toolbar(
+/// A drawing, mapped onto this monitor. Round caps and joins, like the
+/// exported image.
+fn paint_annotation(painter: &Painter, map: Mapping, annotation: &Annotation) {
+    let color = annotation.style.color;
+    let width = annotation.style.width / map.px_per_point.x;
+    let stroke = Stroke::new(width, color);
+    let local = |p: Pos2| map.to_local(p);
+    let dot = |p: Pos2| painter.circle_filled(p, width / 2.0, color);
+    match &annotation.shape {
+        Drawn::Rect(a, b) => {
+            let rect = Rect::from_two_pos(local(*a), local(*b));
+            painter.rect_stroke(rect, width / 2.0, stroke, StrokeKind::Middle);
+        }
+        Drawn::Line(a, b) => {
+            painter.line_segment([local(*a), local(*b)], stroke);
+            dot(local(*a));
+            dot(local(*b));
+        }
+        Drawn::Arrow(a, b) => {
+            let end = arrow_shaft_end(*a, *b, annotation.style.width);
+            painter.line_segment([local(*a), local(end)], stroke);
+            dot(local(*a));
+            if let Some(head) = arrow_head(*a, *b, annotation.style.width) {
+                painter.add(Shape::convex_polygon(
+                    head.iter().map(|p| local(*p)).collect(),
+                    color,
+                    Stroke::NONE,
+                ));
+            }
+        }
+        Drawn::Pen(points) => {
+            let points: Vec<Pos2> = points.iter().map(|p| local(*p)).collect();
+            for p in &points {
+                dot(*p);
+            }
+            if points.len() >= 2 {
+                painter.add(Shape::line(points, stroke));
+            }
+        }
+    }
+}
+
+/// What the editing bar shows besides its layout.
+struct BarView<'a> {
+    desk: &'a Desktop,
+    hovered: Option<BarButton>,
+    /// Where the active-tool pill is (animating between tools).
+    tool_pill: Rect,
+    /// Pop-in progress and overall fade.
+    pop: f32,
+    fade: f32,
+}
+
+fn paint_edit_bar(
     ctx: &egui::Context,
     painter: &Painter,
     screen: Rect,
     view: &OverlayView,
-    bar: Toolbar,
-    hovered: Option<ToolbarButton>,
-    pop: f32,
-    fade: f32,
+    bar: &EditBar,
+    bv: &BarView,
 ) {
-    // Grow from 85% around the corner nearest the selection.
-    let anchor = bar.panel().right_top();
-    let scale = lerp(0.85..=1.0, pop);
+    // Grow from 90% around the corner nearest the selection.
+    let anchor = bar.panel.right_top();
+    let scale = lerp(0.9..=1.0, bv.pop);
     let grow = |r: Rect| {
         Rect::from_min_max(
             anchor + (r.min - anchor) * scale,
             anchor + (r.max - anchor) * scale,
         )
     };
-    let alpha = fade * pop;
+    let alpha = bv.fade * bv.pop;
+    glass(painter, screen, view, grow(bar.panel), PANEL_RADIUS, alpha);
+    for x in &bar.separators {
+        let top = pos2(*x, bar.panel.top() + 10.0);
+        let bottom = pos2(*x, bar.panel.bottom() - 10.0);
+        let line = [
+            anchor + (top - anchor) * scale,
+            anchor + (bottom - anchor) * scale,
+        ];
+        painter.line_segment(
+            line,
+            Stroke::new(1.0, Color32::from_white_alpha(28).gamma_multiply(alpha)),
+        );
+    }
+
+    // The active tool's pill (slides between tools) and the primary Copy button.
+    let pill = grow(bv.tool_pill);
+    painter.rect_filled(pill, BUTTON_RADIUS, ACCENT.gamma_multiply(0.55 * alpha));
+    if let Some(copy) = bar.rect(BarButton::Copy).map(grow) {
+        let glow = Shadow {
+            offset: [0, 3],
+            blur: 14,
+            spread: 0,
+            color: ACCENT.gamma_multiply(0.5 * alpha),
+        };
+        painter.add(glow.as_shape(copy, BUTTON_RADIUS));
+        let copy_hover = ctx.animate_bool_with_time(
+            Id::unique("copy-hover"),
+            bv.hovered == Some(BarButton::Copy),
+            HOVER_TIME,
+        );
+        let fill = lerp_color(ACCENT, ACCENT_LIGHT, copy_hover);
+        painter.rect_filled(copy, BUTTON_RADIUS, fill.gamma_multiply(alpha));
+    }
+
+    let annotations = bv.desk.annotations();
+    for (i, (button, rect)) in bar.buttons.iter().enumerate() {
+        let rect = grow(*rect);
+        if *button != BarButton::Copy {
+            let hover = ctx.animate_bool_with_time(
+                Id::unique(("bar-hover", i)),
+                bv.hovered == Some(*button),
+                HOVER_TIME,
+            );
+            if hover > 0.0 {
+                painter.rect_filled(rect, BUTTON_RADIUS, HOVER.gamma_multiply(hover * alpha));
+            }
+        }
+        let enabled = match button {
+            BarButton::Undo => annotations.can_undo(),
+            BarButton::Redo => annotations.can_redo(),
+            _ => true,
+        };
+        let active = *button == BarButton::Tool(bv.desk.tool()) || *button == BarButton::Copy;
+        let color = if active { Color32::WHITE } else { TEXT };
+        let color = color.gamma_multiply(alpha * if enabled { 1.0 } else { 0.35 });
+        let icon = Rect::from_center_size(rect.center(), vec2(ICON, ICON) * scale);
+        paint_bar_icon(painter, *button, icon, color, bv.desk, alpha);
+    }
+}
+
+/// Line icons for the editing bar, drawn into the square `r`.
+fn paint_bar_icon(
+    painter: &Painter,
+    button: BarButton,
+    r: Rect,
+    color: Color32,
+    desk: &Desktop,
+    alpha: f32,
+) {
+    let stroke = Stroke::new(1.6, color);
+    let c = r.center();
+    let s = r.width() / 14.0;
+    let at = |x: f32, y: f32| r.min + vec2(x, y) * s;
+    let head = |tip: Pos2, dir: Vec2| {
+        let dir = dir.normalized();
+        let side = dir.rot90() * 2.6 * s;
+        let base = tip - dir * 3.6 * s;
+        painter.add(Shape::convex_polygon(
+            vec![tip, base + side, base - side],
+            color,
+            Stroke::NONE,
+        ));
+    };
+    match button {
+        BarButton::Tool(Tool::Move) => {
+            painter.line_segment([at(1.5, 7.0), at(12.5, 7.0)], stroke);
+            painter.line_segment([at(7.0, 1.5), at(7.0, 12.5)], stroke);
+            head(at(0.5, 7.0), vec2(-1.0, 0.0));
+            head(at(13.5, 7.0), vec2(1.0, 0.0));
+            head(at(7.0, 0.5), vec2(0.0, -1.0));
+            head(at(7.0, 13.5), vec2(0.0, 1.0));
+        }
+        BarButton::Tool(Tool::Rect) => {
+            painter.rect_stroke(r.shrink(1.5 * s), 2.0 * s, stroke, StrokeKind::Middle);
+        }
+        BarButton::Tool(Tool::Line) => {
+            painter.line_segment([at(1.5, 12.5), at(12.5, 1.5)], stroke);
+        }
+        BarButton::Tool(Tool::Arrow) => {
+            painter.line_segment([at(1.5, 12.5), at(10.0, 4.0)], stroke);
+            head(at(13.0, 1.0), vec2(1.0, -1.0));
+        }
+        BarButton::Tool(Tool::Pen) => {
+            let points: Vec<Pos2> = (0..=16)
+                .map(|i| {
+                    let t = i as f32 / 16.0;
+                    at(
+                        1.0 + 12.0 * t,
+                        7.0 + (t * std::f32::consts::TAU).sin() * 4.0,
+                    )
+                })
+                .collect();
+            painter.add(Shape::line(points, stroke));
+        }
+        BarButton::Color => {
+            painter.circle_filled(c, 6.0 * s, desk.style().color.gamma_multiply(alpha));
+            painter.circle_stroke(
+                c,
+                6.0 * s,
+                Stroke::new(1.5, Color32::from_white_alpha(200).gamma_multiply(alpha)),
+            );
+        }
+        BarButton::Width => {
+            let index = WIDTHS
+                .iter()
+                .position(|w| *w == desk.style().width)
+                .unwrap_or(1);
+            let thickness = [1.5, 3.0, 4.5][index] * s;
+            painter.line_segment([at(2.0, 7.0), at(12.0, 7.0)], Stroke::new(thickness, color));
+            painter.circle_filled(at(2.0, 7.0), thickness / 2.0, color);
+            painter.circle_filled(at(12.0, 7.0), thickness / 2.0, color);
+        }
+        BarButton::Undo | BarButton::Redo => {
+            let flip = if button == BarButton::Undo { 1.0 } else { -1.0 };
+            let center = at(7.0, 8.0);
+            let points: Vec<Pos2> = (0..=12)
+                .map(|i| {
+                    let a = std::f32::consts::PI * (i as f32 / 12.0);
+                    center + vec2(-a.cos() * 5.0 * flip, -a.sin() * 5.0) * s
+                })
+                .collect();
+            painter.add(Shape::line(points, stroke));
+            head(center + vec2(-5.0 * flip, 3.2) * s, vec2(0.0, 1.0));
+        }
+        BarButton::Cancel => {
+            let stroke = Stroke::new(2.0, CANCEL.gamma_multiply(alpha));
+            painter.line_segment([at(2.5, 2.5), at(11.5, 11.5)], stroke);
+            painter.line_segment([at(2.5, 11.5), at(11.5, 2.5)], stroke);
+        }
+        BarButton::Save => {
+            painter.rect_stroke(r.shrink(1.0 * s), 2.0 * s, stroke, StrokeKind::Middle);
+            painter.rect_stroke(
+                Rect::from_min_max(at(4.0, 1.0), at(10.0, 5.0)),
+                0.5 * s,
+                stroke,
+                StrokeKind::Middle,
+            );
+            painter.rect_stroke(
+                Rect::from_min_max(at(3.5, 8.5), at(10.5, 13.0)),
+                0.5 * s,
+                stroke,
+                StrokeKind::Middle,
+            );
+        }
+        BarButton::Copy => {
+            painter.rect_stroke(
+                Rect::from_min_max(at(2.0, 2.5), at(12.0, 13.5)),
+                2.0 * s,
+                stroke,
+                StrokeKind::Middle,
+            );
+            painter.rect_filled(
+                Rect::from_min_max(at(4.5, 0.8), at(9.5, 4.0)),
+                1.2 * s,
+                color,
+            );
+            painter.line_segment([at(4.5, 7.5), at(9.5, 7.5)], Stroke::new(1.3, color));
+            painter.line_segment([at(4.5, 10.0), at(8.0, 10.0)], Stroke::new(1.3, color));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_popover(
+    painter: &Painter,
+    screen: Rect,
+    view: &OverlayView,
+    kind: Popover,
+    layout: &crate::edit_bar::PopoverLayout,
+    desk: &Desktop,
+    hovered: Option<usize>,
+    alpha: f32,
+) {
+    let anchor = layout.panel.center_top();
+    let scale = lerp(0.9..=1.0, alpha);
+    let grow = |r: Rect| {
+        Rect::from_min_max(
+            anchor + (r.min - anchor) * scale,
+            anchor + (r.max - anchor) * scale,
+        )
+    };
     glass(
         painter,
         screen,
         view,
-        grow(bar.panel()),
+        grow(layout.panel),
         PANEL_RADIUS,
         alpha,
     );
-    for (rect, button) in [
-        (bar.cancel, ToolbarButton::Cancel),
-        (bar.confirm, ToolbarButton::Confirm),
-    ] {
-        let rect = grow(rect);
-        let hover = ctx.animate_bool_with_time(
-            Id::unique(("tool-hover", button as usize)),
-            hovered == Some(button),
-            HOVER_TIME,
-        );
-        if hover > 0.0 {
-            painter.rect_filled(rect, BUTTON_RADIUS, HOVER.gamma_multiply(hover * alpha));
-        }
-        let c = rect.center();
-        let r = BUTTON * 0.2 * scale;
-        match button {
-            ToolbarButton::Cancel => {
-                let stroke = Stroke::new(2.0, CANCEL.gamma_multiply(alpha));
-                painter.line_segment([c + vec2(-r, -r), c + vec2(r, r)], stroke);
-                painter.line_segment([c + vec2(-r, r), c + vec2(r, -r)], stroke);
+    let style = desk.style();
+    for (i, item) in layout.items.iter().enumerate() {
+        let item = grow(*item);
+        let hover = hovered == Some(i);
+        match kind {
+            Popover::Color => {
+                let color = PALETTE[i];
+                let radius = if hover { 10.5 } else { 9.0 } * scale;
+                if color == style.color {
+                    painter.circle_stroke(
+                        item.center(),
+                        12.5 * scale,
+                        Stroke::new(2.0, Color32::WHITE.gamma_multiply(alpha)),
+                    );
+                }
+                painter.circle_filled(item.center(), radius, color.gamma_multiply(alpha));
+                painter.circle_stroke(
+                    item.center(),
+                    radius,
+                    Stroke::new(1.0, Color32::from_white_alpha(60).gamma_multiply(alpha)),
+                );
             }
-            ToolbarButton::Confirm => {
-                let stroke = Stroke::new(2.2, CONFIRM.gamma_multiply(alpha));
-                let corner = c + vec2(-r * 0.25, r * 0.8);
-                painter.line_segment([c + vec2(-r * 1.05, 0.0), corner], stroke);
-                painter.line_segment([corner, c + vec2(r * 1.1, -r * 0.85)], stroke);
+            Popover::Width => {
+                if WIDTHS[i] == style.width {
+                    painter.rect_filled(item, BUTTON_RADIUS, ACCENT.gamma_multiply(0.55 * alpha));
+                } else if hover {
+                    painter.rect_filled(item, BUTTON_RADIUS, HOVER.gamma_multiply(alpha));
+                }
+                let thickness = [2.0, 4.0, 7.0][i] * scale;
+                let (a, b) = (
+                    item.left_center() + vec2(9.0, 0.0),
+                    item.right_center() - vec2(9.0, 0.0),
+                );
+                let color = TEXT.gamma_multiply(alpha);
+                painter.line_segment([a, b], Stroke::new(thickness, color));
+                painter.circle_filled(a, thickness / 2.0, color);
+                painter.circle_filled(b, thickness / 2.0, color);
             }
         }
     }
+}
+
+/// A small label above (or below) the bar naming a button and its shortcut.
+#[allow(clippy::too_many_arguments)]
+fn paint_tooltip(
+    painter: &Painter,
+    screen: Rect,
+    view: &OverlayView,
+    bar: &EditBar,
+    button: Rect,
+    text: &str,
+    alpha: f32,
+) {
+    if alpha <= 0.0 {
+        return;
+    }
+    let galley = painter.layout_no_wrap(
+        text.to_owned(),
+        FontId::proportional(12.0),
+        TEXT.gamma_multiply(alpha),
+    );
+    let size = galley.size() + vec2(16.0, 8.0);
+    let above = bar.panel.min.y - 6.0 - size.y;
+    let top = if above >= screen.min.y {
+        above
+    } else {
+        bar.panel.max.y + 6.0
+    };
+    let left = (button.center().x - size.x / 2.0)
+        .clamp(screen.min.x, (screen.max.x - size.x).max(screen.min.x));
+    let pill = Rect::from_min_size(pos2(left, top), size).translate(vec2(0.0, 3.0 * (1.0 - alpha)));
+    glass(painter, screen, view, pill, BUTTON_RADIUS, alpha);
+    painter.galley(
+        pill.center() - galley.size() / 2.0,
+        galley,
+        TEXT.gamma_multiply(alpha),
+    );
+}
+
+/// A confirmation like "Saved" shown while the overlay closes.
+fn paint_toast(painter: &Painter, screen: Rect, view: &OverlayView, text: &str, alpha: f32) {
+    if alpha <= 0.0 {
+        return;
+    }
+    let galley = painter.layout_no_wrap(
+        text.to_owned(),
+        FontId::proportional(14.0),
+        TEXT.gamma_multiply(alpha),
+    );
+    let size = galley.size() + vec2(52.0, 18.0);
+    let center = pos2(
+        screen.center().x,
+        screen.max.y - 120.0 + 8.0 * (1.0 - alpha),
+    );
+    let pill = Rect::from_center_size(center, size * lerp(0.94..=1.0, alpha));
+    glass(
+        painter,
+        screen,
+        view,
+        pill,
+        CornerRadius::same(255).nw,
+        alpha,
+    );
+    let check = pill.left_center() + vec2(20.0, 0.0);
+    let stroke = Stroke::new(2.0, CONFIRM.gamma_multiply(alpha));
+    painter.line_segment([check + vec2(-5.0, 0.0), check + vec2(-1.5, 3.5)], stroke);
+    painter.line_segment([check + vec2(-1.5, 3.5), check + vec2(5.0, -3.5)], stroke);
+    painter.galley(
+        pos2(check.x + 12.0, pill.center().y - galley.size().y / 2.0),
+        galley,
+        TEXT.gamma_multiply(alpha),
+    );
 }
 
 /// A small frosted pill under the mode bar explaining what to do next.
@@ -906,8 +1474,8 @@ mod tests {
     use egui::{Event, Key, Modifiers, PointerButton, RawInput, Rect, pos2, vec2};
 
     /// One overlay window over a desktop of two monitors (in global pixels):
-    /// monitor 0 is 200x200 at (0,0); monitor 1 is 200x200 to its left. The
-    /// window is 100x100 points, so 2 px per point.
+    /// monitor 0 is 1200x800 at (0,0); monitor 1 is 1200x800 to its left. The
+    /// window is 600x400 points, so 2 px per point.
     struct Harness {
         ctx: egui::Context,
         texture: egui::TextureHandle,
@@ -920,8 +1488,8 @@ mod tests {
 
     fn monitors() -> Vec<Rect> {
         vec![
-            Rect::from_min_size(pos2(0., 0.), vec2(200., 200.)),
-            Rect::from_min_size(pos2(-200., 0.), vec2(200., 200.)),
+            Rect::from_min_size(pos2(0., 0.), vec2(1200., 800.)),
+            Rect::from_min_size(pos2(-1200., 0.), vec2(1200., 800.)),
         ]
     }
 
@@ -954,10 +1522,22 @@ mod tests {
             self.frame_at(time, events)
         }
 
+        fn frame_with(
+            &mut self,
+            modifiers: Modifiers,
+            events: Vec<Event>,
+        ) -> Option<OverlayOutcome> {
+            let mut all = vec![Event::ModifiersChanged(modifiers)];
+            all.extend(events);
+            let outcome = self.frame(all);
+            self.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+            outcome
+        }
+
         fn frame_at(&mut self, time: f64, events: Vec<Event>) -> Option<OverlayOutcome> {
             self.time = time;
             let input = RawInput {
-                screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(100., 100.))),
+                screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(600., 400.))),
                 time: Some(time),
                 events,
                 ..Default::default()
@@ -966,8 +1546,8 @@ mod tests {
             let view = OverlayView {
                 capture: &self.texture,
                 blurred: &self.texture,
-                image_size: [200, 200],
-                view_px: [200, 200],
+                image_size: [1200, 800],
+                view_px: [1200, 800],
                 monitor: self.monitor,
                 origin,
             };
@@ -995,6 +1575,16 @@ mod tests {
 
     fn moved(x: f32, y: f32) -> Event {
         Event::PointerMoved(pos2(x, y))
+    }
+
+    fn key_with(key: Key, modifiers: Modifiers) -> Event {
+        Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
     }
 
     fn key(key: Key) -> Event {
@@ -1038,7 +1628,13 @@ mod tests {
     };
 
     fn screen() -> Rect {
-        Rect::from_min_size(pos2(0., 0.), vec2(100., 100.))
+        Rect::from_min_size(pos2(0., 0.), vec2(600., 400.))
+    }
+
+    /// Where the editing bar's `button` is for the usual selection.
+    fn bar_button(button: BarButton) -> Pos2 {
+        let sel = Rect::from_min_max(pos2(10., 60.), pos2(50., 90.));
+        edit_bar(sel, screen()).rect(button).unwrap().center()
     }
 
     #[test]
@@ -1072,7 +1668,7 @@ mod tests {
         assert_eq!(
             h.desk.confirm(),
             Some(DeskRect {
-                x: -180,
+                x: -1180,
                 y: 120,
                 w: 80,
                 h: 60
@@ -1087,7 +1683,7 @@ mod tests {
         select(&mut h);
         assert_eq!(
             h.frame(vec![key(Key::Enter)]),
-            Some(OverlayOutcome::Copy(SELECTED))
+            Some(OverlayOutcome::Finish(SELECTED, Action::Copy))
         );
         assert_eq!(
             h.frame(vec![key(Key::Escape)]),
@@ -1109,14 +1705,24 @@ mod tests {
     }
 
     #[test]
-    fn the_confirm_button_copies() {
+    fn the_copy_button_copies() {
         let mut h = Harness::new();
         select(&mut h);
-        let sel = Rect::from_min_max(pos2(10., 60.), pos2(50., 90.));
-        let c = toolbar(sel, screen()).confirm.center();
+        let c = bar_button(BarButton::Copy);
         assert_eq!(
             h.frame(click(c.x, c.y)),
-            Some(OverlayOutcome::Copy(SELECTED))
+            Some(OverlayOutcome::Finish(SELECTED, Action::Copy))
+        );
+    }
+
+    #[test]
+    fn the_save_button_saves() {
+        let mut h = Harness::new();
+        select(&mut h);
+        let c = bar_button(BarButton::Save);
+        assert_eq!(
+            h.frame(click(c.x, c.y)),
+            Some(OverlayOutcome::Finish(SELECTED, Action::Save))
         );
     }
 
@@ -1124,25 +1730,111 @@ mod tests {
     fn the_cancel_button_cancels() {
         let mut h = Harness::new();
         select(&mut h);
-        let sel = Rect::from_min_max(pos2(10., 60.), pos2(50., 90.));
-        let c = toolbar(sel, screen()).cancel.center();
+        let c = bar_button(BarButton::Cancel);
         assert_eq!(h.frame(click(c.x, c.y)), Some(OverlayOutcome::Cancelled));
     }
 
     #[test]
-    fn the_toolbar_is_only_on_the_monitor_holding_the_corner() {
+    fn the_bar_is_only_on_the_monitor_holding_the_corner() {
         // The selection sits on monitor 0; this window is monitor 1, so
-        // clicking where its toolbar would be (below the mode bar) does not
-        // confirm anything.
+        // clicking where its bar would be does not copy anything.
         let mut h = Harness::on(1, CaptureMode::Area);
-        h.desk.pointer_moved(0, Some(pos2(20., 40.)));
-        h.desk.press(pos2(20., 40.));
-        h.desk.release(pos2(100., 80.));
-        let sel = Rect::from_min_max(pos2(10., 20.), pos2(50., 40.));
-        let c = toolbar(sel, screen()).confirm.center();
-        assert!(c.y > 48.0, "toolbar must not overlap the mode bar here");
+        h.desk.pointer_moved(0, Some(pos2(20., 120.)));
+        h.desk.press(pos2(20., 120.));
+        h.desk.release(pos2(100., 180.));
+        let c = bar_button(BarButton::Copy);
         assert_eq!(h.frame(click(c.x, c.y)), None);
-        assert_eq!(h.desk.confirm().map(|r| r.x), Some(20));
+        assert_eq!(h.desk.confirm(), Some(SELECTED));
+    }
+
+    #[test]
+    fn tool_keys_pick_a_tool_and_drags_then_draw() {
+        let mut h = Harness::new();
+        select(&mut h);
+        h.frame(vec![key(Key::R)]);
+        assert_eq!(h.desk.tool(), Tool::Rect);
+        drag(&mut h, (20., 65.), (40., 85.));
+        assert_eq!(h.desk.annotations().iter().count(), 1);
+        assert_eq!(h.desk.confirm(), Some(SELECTED));
+    }
+
+    #[test]
+    fn the_bar_tool_buttons_pick_a_tool() {
+        let mut h = Harness::new();
+        select(&mut h);
+        let c = bar_button(BarButton::Tool(Tool::Arrow));
+        h.frame(click(c.x, c.y));
+        assert_eq!(h.desk.tool(), Tool::Arrow);
+    }
+
+    #[test]
+    fn the_color_popover_sets_the_color() {
+        let mut h = Harness::new();
+        select(&mut h);
+        let c = bar_button(BarButton::Color);
+        h.frame(click(c.x, c.y));
+        let sel = Rect::from_min_max(pos2(10., 60.), pos2(50., 90.));
+        let layout = popover_layout(Popover::Color, &edit_bar(sel, screen()), screen());
+        let swatch = layout.items[4].center();
+        h.frame(click(swatch.x, swatch.y));
+        assert_eq!(h.desk.style().color, PALETTE[4]);
+        // The popover closed: clicking the same spot again does nothing.
+        h.desk.set_color(PALETTE[0]);
+        h.frame(click(swatch.x, swatch.y));
+        assert_eq!(h.desk.style().color, PALETTE[0]);
+    }
+
+    #[test]
+    fn the_width_popover_sets_the_width() {
+        let mut h = Harness::new();
+        select(&mut h);
+        let c = bar_button(BarButton::Width);
+        h.frame(click(c.x, c.y));
+        let sel = Rect::from_min_max(pos2(10., 60.), pos2(50., 90.));
+        let layout = popover_layout(Popover::Width, &edit_bar(sel, screen()), screen());
+        let item = layout.items[2].center();
+        h.frame(click(item.x, item.y));
+        assert_eq!(h.desk.style().width, WIDTHS[2]);
+    }
+
+    #[test]
+    fn escape_closes_an_open_popover_before_cancelling() {
+        let mut h = Harness::new();
+        select(&mut h);
+        let c = bar_button(BarButton::Color);
+        h.frame(click(c.x, c.y));
+        assert_eq!(h.frame(vec![key(Key::Escape)]), None);
+        assert_eq!(h.desk.confirm(), Some(SELECTED));
+        assert_eq!(
+            h.frame(vec![key(Key::Escape)]),
+            Some(OverlayOutcome::Cancelled)
+        );
+    }
+
+    #[test]
+    fn keyboard_shortcuts_finish_and_undo() {
+        let ctrl = Modifiers::COMMAND;
+        let ctrl_shift = Modifiers::COMMAND | Modifiers::SHIFT;
+        let mut h = Harness::new();
+        select(&mut h);
+        assert_eq!(
+            h.frame(vec![egui::Event::Copy]),
+            Some(OverlayOutcome::Finish(SELECTED, Action::Copy))
+        );
+        assert_eq!(
+            h.frame_with(ctrl, vec![key_with(Key::S, ctrl)]),
+            Some(OverlayOutcome::Finish(SELECTED, Action::Save))
+        );
+        assert_eq!(
+            h.frame_with(ctrl_shift, vec![key_with(Key::S, ctrl_shift)]),
+            Some(OverlayOutcome::Finish(SELECTED, Action::SaveAs))
+        );
+        h.frame(vec![key(Key::L)]);
+        drag(&mut h, (20., 65.), (40., 85.));
+        h.frame_with(ctrl, vec![key_with(Key::Z, ctrl)]);
+        assert!(h.desk.annotations().is_empty());
+        h.frame_with(ctrl, vec![key_with(Key::Y, ctrl)]);
+        assert_eq!(h.desk.annotations().iter().count(), 1);
     }
 
     #[test]
@@ -1250,10 +1942,10 @@ mod tests {
         assert_eq!(
             h.desk.confirm(),
             Some(DeskRect {
-                x: -200,
+                x: -1200,
                 y: 0,
-                w: 200,
-                h: 200
+                w: 1200,
+                h: 800
             })
         );
     }
@@ -1289,28 +1981,6 @@ mod tests {
         h.state.begin_close(false);
         assert_eq!(h.frame_at(10.01, vec![key(Key::Escape)]), None);
         assert_eq!(h.frame_at(10.02, vec![key(Key::Num2)]), None);
-    }
-
-    #[test]
-    fn toolbar_goes_below_selection_when_there_is_room() {
-        let sel = Rect::from_min_max(pos2(200., 10.), pos2(500., 40.));
-        let t = toolbar(sel, Rect::from_min_size(pos2(0., 0.), vec2(1000., 1000.)));
-        assert!(t.cancel.min.y > 40. && t.confirm.min.y > 40.);
-        assert!(t.cancel.max.x < t.confirm.min.x);
-        assert!((t.confirm.max.x - 500.).abs() < 0.01);
-    }
-
-    #[test]
-    fn toolbar_stays_on_screen() {
-        let screen = Rect::from_min_size(pos2(0., 0.), vec2(1000., 1000.));
-        for sel in [
-            Rect::from_min_max(pos2(100., 900.), pos2(400., 999.)),
-            Rect::from_min_max(pos2(0., 10.), pos2(20., 40.)),
-            screen,
-        ] {
-            let t = toolbar(sel, screen);
-            assert!(screen.contains_rect(t.cancel) && screen.contains_rect(t.confirm));
-        }
     }
 
     #[test]

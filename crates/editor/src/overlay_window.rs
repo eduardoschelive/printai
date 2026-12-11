@@ -265,10 +265,11 @@ impl OverlayWindow {
         });
     }
 
-    /// Plays the close animation (with a copy flash when `flash`), then hides.
-    pub fn close(&mut self, flash: bool) {
+    /// Plays the close animation (with a copy flash when `flash`, holding
+    /// `toast` on screen first when given), then hides.
+    pub fn close(&mut self, flash: bool, toast: Option<&'static str>) {
         if self.visible {
-            self.state.begin_close(flash);
+            self.state.begin_close_with(flash, toast);
             self.window.request_redraw();
         }
     }

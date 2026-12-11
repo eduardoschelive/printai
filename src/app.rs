@@ -6,7 +6,7 @@ use crate::platform::{self, capture, clipboard, save, snipping, tray};
 use image::RgbaImage;
 use screenxoter_editor::compose::crop_desktop;
 use screenxoter_editor::desktop::{DeskRect, Desktop};
-use screenxoter_editor::overlay_ui::{CaptureMode, OverlayOutcome};
+use screenxoter_editor::overlay_ui::{Action, CaptureMode, OverlayOutcome};
 use screenxoter_editor::overlay_window::{OverlayWindow, overlay_window_size};
 use screenxoter_editor::session::Session;
 use std::path::PathBuf;
@@ -32,6 +32,9 @@ pub enum SnippingAnswer {
     FixFailed,
     Declined,
 }
+
+/// Shown for a moment after Save, before the overlay closes.
+const SAVED_TOAST: &str = "Saved to Pictures\\Screenshots";
 
 const SNIPPING_TITLE: &str = "screenxoter";
 const SNIPPING_QUESTION: &str = "Windows is set to open Snipping Tool when you press Print Screen, so both open at the same time.\n\nTurn that off so Print Screen opens only screenxoter?\n\nYou can turn it back on any time in Settings > Accessibility > Keyboard.";
@@ -287,8 +290,13 @@ impl App {
 
     /// Fades the overlays out (flashing those showing part of `copied`) and
     /// returns the session's captures.
-    fn close_selection(&mut self, copied: Option<DeskRect>) -> Option<Vec<Option<RgbaImage>>> {
-        for overlay in &mut self.overlays {
+    fn close_selection(
+        &mut self,
+        copied: Option<DeskRect>,
+        toast: Option<&'static str>,
+    ) -> Option<Vec<Option<RgbaImage>>> {
+        let toast_on = self.desk.toolbar_monitor();
+        for (i, overlay) in self.overlays.iter_mut().enumerate() {
             let (p, s) = (overlay.monitor_position(), overlay.monitor_size());
             let flashes = copied.is_some_and(|r| {
                 i64::from(r.x) < i64::from(p.x) + i64::from(s.width)
@@ -296,7 +304,7 @@ impl App {
                     && i64::from(r.y) < i64::from(p.y) + i64::from(s.height)
                     && i64::from(p.y) < i64::from(r.y) + i64::from(r.h)
             });
-            overlay.close(flashes);
+            overlay.close(flashes, toast.filter(|_| toast_on == Some(i)));
         }
         self.session.take()
     }
@@ -309,14 +317,21 @@ impl App {
         }
     }
 
-    /// Copies `rect` of the desktop: the monitors it touches, cut together.
-    fn finish(&mut self, rect: DeskRect) {
+    /// Exports `rect` of the desktop (the monitors it touches, cut together,
+    /// with the drawings burned in) the way `action` says.
+    fn finish(&mut self, rect: DeskRect, action: Action) {
         let positions: Vec<(i32, i32)> = self
             .overlays
             .iter()
             .map(|o| (o.monitor_position().x, o.monitor_position().y))
             .collect();
-        let Some(captures) = self.close_selection(Some(rect)) else {
+        let annotations: Vec<_> = self.desk.annotations().iter().cloned().collect();
+        let (flash, toast) = match action {
+            Action::Copy => (Some(rect), None),
+            Action::Save => (Some(rect), Some(SAVED_TOAST)),
+            Action::SaveAs => (None, None),
+        };
+        let Some(captures) = self.close_selection(flash, toast) else {
             return;
         };
         let parts: Vec<((i32, i32), RgbaImage)> = positions
@@ -324,24 +339,15 @@ impl App {
             .zip(captures)
             .filter_map(|(pos, capture)| capture.map(|c| (pos, c)))
             .collect();
-        let annotations = Vec::new();
-        self.spawn_export(move || {
-            let refs: Vec<((i32, i32), &RgbaImage)> = parts.iter().map(|(p, c)| (*p, c)).collect();
-            let image = crop_desktop(&refs, rect);
-            Some(Session::new(image, (rect.x, rect.y), annotations).export())
-        });
-    }
-
-    /// Builds the image on a worker thread, then copies and maybe saves it.
-    fn spawn_export(&self, build: impl FnOnce() -> Option<RgbaImage> + Send + 'static) {
-        let save_dir = self.config.save_to_file.then(save::default_dir).flatten();
-        let spawned =
-            std::thread::Builder::new()
-                .name("export".into())
-                .spawn(move || match build() {
-                    Some(image) => export(&image, save_dir),
-                    None => log::error!("nothing to export"),
-                });
+        let spawned = std::thread::Builder::new()
+            .name("export".into())
+            .spawn(move || {
+                let refs: Vec<((i32, i32), &RgbaImage)> =
+                    parts.iter().map(|(p, c)| (*p, c)).collect();
+                let image = crop_desktop(&refs, rect);
+                let image = Session::new(image, (rect.x, rect.y), annotations).export();
+                export(&image, action);
+            });
         if let Err(e) = spawned {
             log::error!("starting export thread: {e}");
         }
@@ -396,25 +402,37 @@ impl App {
             log::error!("saving config: {e}");
         }
     }
-
-    fn toggle_save(&mut self) {
-        self.config.save_to_file = !self.config.save_to_file;
-        if let Some(tray) = &self.tray {
-            tray.set_save_checked(self.config.save_to_file);
-        }
-        self.store_config();
-    }
 }
 
-/// Runs on a worker thread after the overlay is hidden.
-fn export(image: &RgbaImage, save_dir: Option<PathBuf>) {
-    if let Err(e) = clipboard::copy_image(image) {
-        log::error!("{e}");
-    }
-    if let Some(dir) = save_dir {
-        match save::save_png(image, &dir, chrono::Local::now().naive_local()) {
-            Ok(path) => log::info!("saved {}", path.display()),
-            Err(e) => log::error!("saving screenshot to {}: {e}", dir.display()),
+/// Runs on a worker thread: copies or saves the finished image.
+fn export(image: &RgbaImage, action: Action) {
+    let now = chrono::Local::now().naive_local();
+    match action {
+        Action::Copy => {
+            if let Err(e) = clipboard::copy_image(image) {
+                log::error!("{e}");
+            }
+        }
+        Action::Save => {
+            let Some(dir) = save::default_dir() else {
+                log::error!("no Pictures folder to save the screenshot in");
+                return;
+            };
+            match save::save_png(image, &dir, now) {
+                Ok(path) => log::info!("saved {}", path.display()),
+                Err(e) => log::error!("saving screenshot to {}: {e}", dir.display()),
+            }
+        }
+        Action::SaveAs => {
+            let dir = save::default_dir();
+            let name = save::screenshot_file_name(now, 0);
+            let Some(path) = save::ask_save_path(dir.as_deref(), &name) else {
+                return; // The user closed the dialog.
+            };
+            match save::save_png_to(image, &path) {
+                Ok(()) => log::info!("saved {}", path.display()),
+                Err(e) => log::error!("saving screenshot to {}: {e}", path.display()),
+            }
         }
     }
 }
@@ -427,7 +445,7 @@ impl ApplicationHandler<AppEvent> for App {
         self.started = true;
         let conflict =
             snipping::snipping_enabled(platform::read_snipping_value(), platform::windows_build());
-        match tray::create_tray(self.config.save_to_file, conflict) {
+        match tray::create_tray(conflict) {
             Ok(tray) => self.tray = Some(tray),
             Err(e) => log::error!("{e}"),
         }
@@ -450,8 +468,6 @@ impl ApplicationHandler<AppEvent> for App {
                 let Some(tray) = &self.tray else { return };
                 if e.id == tray.take_id {
                     self.on_printscreen(event_loop);
-                } else if e.id == tray.save_id {
-                    self.toggle_save();
                 } else if e.id == tray.fix_id {
                     self.ask_about_snipping();
                 } else if e.id == tray.quit_id {
@@ -466,7 +482,7 @@ impl ApplicationHandler<AppEvent> for App {
             return;
         };
         if matches!(event, WindowEvent::CloseRequested) {
-            self.close_selection(None);
+            self.close_selection(None, None);
             return;
         }
         let revision = self.desk.revision();
@@ -481,10 +497,10 @@ impl ApplicationHandler<AppEvent> for App {
             }
         }
         match outcome {
-            Some(OverlayOutcome::Copy(rect)) => self.finish(rect),
+            Some(OverlayOutcome::Finish(rect, action)) => self.finish(rect, action),
             Some(OverlayOutcome::ModeChanged(mode)) => self.mode_changed(mode),
             Some(OverlayOutcome::Cancelled) => {
-                self.close_selection(None);
+                self.close_selection(None, None);
             }
             None => {}
         }
