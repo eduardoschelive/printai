@@ -493,17 +493,10 @@ fn paint(
             }
         }
         CaptureMode::Screen | CaptureMode::AllScreens => {
-            // Each monitor cross-fades between dimmed and lit; the frame
-            // travels on its own, so nothing wipes across the screen.
+            // Each monitor cross-fades between dimmed and lit, frame included.
             let lit = desk.lit(view.monitor, now);
             paint_dim(painter, screen, Rect::NOTHING, fade * (1.0 - lit));
-            let frame = match mode {
-                CaptureMode::AllScreens => Some((screen, fade * lit)),
-                _ => highlight.map(|r| (r, fade)),
-            };
-            if let Some((rect, alpha)) = frame {
-                paint_frame(painter, rect, alpha);
-            }
+            paint_frame(painter, screen, fade * lit);
         }
     }
     if mode == CaptureMode::Area
