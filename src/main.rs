@@ -24,12 +24,17 @@ fn forward<E>(
 }
 
 fn main() {
+    logging::install_panic_hook();
     let dir = config::default_dir();
-    if let Some(dir) = &dir {
-        logging::init(dir);
-    }
 
-    let _instance = match platform::acquire_single_instance() {
+    // Check for a running instance before opening the log, so a second
+    // launch never starts the running instance's log over.
+    let instance = platform::acquire_single_instance();
+    let first = !matches!(instance, Ok(None));
+    if let Some(dir) = &dir {
+        logging::init(dir, first);
+    }
+    let _instance = match instance {
         Ok(Some(guard)) => Some(guard),
         Ok(None) => {
             log::info!("another instance is running, exiting");

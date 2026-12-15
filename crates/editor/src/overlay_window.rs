@@ -202,22 +202,15 @@ impl OverlayWindow {
     /// Shows `capture` frozen under the dimmed overlay. The first frame is
     /// painted before the window becomes visible, so stale content never shows.
     /// `index` is this overlay's monitor in `desk`; `now` the shared clock.
-    pub fn show(
-        &mut self,
-        capture: &RgbaImage,
-        focus: bool,
-        desk: &mut Desktop,
-        index: usize,
-        now: f64,
-    ) {
+    /// Taking keyboard focus is left to the platform layer: winit's
+    /// `focus_window` fakes an Alt press, which can leave the previous app's
+    /// menu bar active.
+    pub fn show(&mut self, capture: &RgbaImage, desk: &mut Desktop, index: usize, now: f64) {
         self.set_capture(capture);
         self.state = OverlayState::default();
         self.visible = true;
         self.redraw(desk, index, now);
         self.window.set_visible(true);
-        if focus {
-            self.window.focus_window();
-        }
     }
 
     /// Asks for a frame, e.g. because the shared selection changed.

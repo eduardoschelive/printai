@@ -340,6 +340,43 @@ pub fn ui_font() -> Option<Vec<u8>> {
         .find_map(|name| std::fs::read(fonts.join(name)).ok())
 }
 
+/// Gives an overlay keyboard focus without faking key presses. A process
+/// in the background can't simply take the foreground, and winit works
+/// around that by injecting an Alt press, which can leave the previous app's
+/// menu bar active. Instead, briefly attach our input queue to the
+/// foreground window's thread, which makes the switch allowed.
+pub fn focus_overlay(window: &winit::window::Window) {
+    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow,
+    };
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let hwnd = match window.window_handle().map(|h| h.as_raw()) {
+        Ok(RawWindowHandle::Win32(h)) => windows::Win32::Foundation::HWND(h.hwnd.get() as *mut _),
+        _ => return,
+    };
+    // SAFETY: plain Win32 calls on live windows/threads; the attach is
+    // undone before returning.
+    unsafe {
+        let ours = GetCurrentThreadId();
+        let theirs = GetWindowThreadProcessId(GetForegroundWindow(), None);
+        let attach = theirs != 0 && theirs != ours;
+        if attach {
+            let _ = AttachThreadInput(ours, theirs, true);
+        }
+        let _ = BringWindowToTop(hwnd);
+        if !SetForegroundWindow(hwnd).as_bool() {
+            log::warn!("could not bring the overlay to the foreground");
+        }
+        let _ = SetFocus(Some(hwnd));
+        if attach {
+            let _ = AttachThreadInput(ours, theirs, false);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

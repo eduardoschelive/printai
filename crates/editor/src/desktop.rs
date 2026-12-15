@@ -25,8 +25,17 @@ pub struct DeskRect {
 impl DeskRect {
     /// The smallest pixel rectangle covering `r` (rounded outward).
     pub fn covering(r: Rect) -> Self {
-        let (x0, y0) = (r.min.x.floor(), r.min.y.floor());
-        let (x1, y1) = (r.max.x.ceil(), r.max.y.ceil());
+        // Converting points back to pixels at fractional scales (175%, 350%)
+        // leaves noise like 20.0001; that is pixel 20, not 21.
+        let snap = |v: f32| {
+            if (v - v.round()).abs() < 1e-3 {
+                v.round()
+            } else {
+                v
+            }
+        };
+        let (x0, y0) = (snap(r.min.x).floor(), snap(r.min.y).floor());
+        let (x1, y1) = (snap(r.max.x).ceil(), snap(r.max.y).ceil());
         Self {
             x: x0 as i32,
             y: y0 as i32,
@@ -530,6 +539,32 @@ mod tests {
         d.press(pos2(from.0, from.1));
         d.pointer_moved(0, Some(pos2(to.0, to.1)));
         d.release(pos2(to.0, to.1));
+    }
+
+    #[test]
+    fn covering_ignores_float_noise_from_fractional_scaling() {
+        // At 175% a pixel edge comes back from points as 20.0001 or 9.9999.
+        let r = Rect::from_min_max(pos2(9.9999, 10.0003), pos2(30.0002, 40.0));
+        assert_eq!(
+            DeskRect::covering(r),
+            DeskRect {
+                x: 10,
+                y: 10,
+                w: 20,
+                h: 30
+            }
+        );
+        // Real fractions still round outward.
+        let r = Rect::from_min_max(pos2(9.5, 10.0), pos2(30.2, 40.0));
+        assert_eq!(
+            DeskRect::covering(r),
+            DeskRect {
+                x: 9,
+                y: 10,
+                w: 22,
+                h: 30
+            }
+        );
     }
 
     #[test]

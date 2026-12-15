@@ -269,7 +269,10 @@ impl App {
             let focus = cursor.is_some_and(|(x, y)| {
                 x >= p.x && y >= p.y && x < p.x + s.width as i32 && y < p.y + s.height as i32
             });
-            overlay.show(image, focus, &mut self.desk, index, now);
+            overlay.show(image, &mut self.desk, index, now);
+            if focus {
+                platform::focus_overlay(overlay.window());
+            }
         }
 
         if session.iter().all(Option::is_none) {
