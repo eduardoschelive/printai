@@ -1,0 +1,3 @@
+// The app icon, embedded into printai.exe (Explorer, taskbar) and loaded by
+// the tray icon as resource 1, so Windows picks the exact size per DPI.
+1 ICON "assets/icon/printai.ico"

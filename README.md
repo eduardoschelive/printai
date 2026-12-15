@@ -46,6 +46,15 @@ cargo test -p printai_editor                       # portable editor, runs on Li
 cargo test --workspace --target x86_64-pc-windows-gnu  # everything, runs on Windows via WSL interop
 ```
 
+## Icon
+
+The app icon is drawn in SVG under `assets/icon/`: `printai.svg` (32 px and up), `printai-small.svg` (20–24 px) and `printai-16.svg` (16 px, fitted to the pixel grid). After changing them, regenerate the multi-size `printai.ico` that gets embedded into the executable:
+
+```sh
+cargo run -p printai-icon                 # writes assets/icon/printai.ico
+cargo run -p printai-icon -- preview.png  # also writes a preview sheet
+```
+
 ## Files
 
 | What | Where |

@@ -36,8 +36,17 @@ pub fn create_tray(show_fix: bool) -> Result<Tray, String> {
     menu.append_items(&[&PredefinedMenuItem::separator(), &quit])
         .map_err(|e| format!("building tray menu: {e}"))?;
 
-    let icon = Icon::from_rgba(icon_rgba(), ICON_SIZE, ICON_SIZE)
-        .map_err(|e| format!("building tray icon: {e}"))?;
+    // The icon embedded in the executable (resource 1, see build.rs): Windows
+    // picks its exact size for the tray at the current display scale. The
+    // drawn icon only covers a build without it.
+    let icon = match Icon::from_resource(1, None) {
+        Ok(icon) => icon,
+        Err(e) => {
+            log::warn!("embedded icon unavailable ({e}); using the drawn one");
+            Icon::from_rgba(icon_rgba(), ICON_SIZE, ICON_SIZE)
+                .map_err(|e| format!("building tray icon: {e}"))?
+        }
+    };
     let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu.clone()))
         .with_menu_on_left_click(false)

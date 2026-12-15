@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" shape-rendering="crispEdges">
+  <!-- printaí icon hand-fitted to the 16 px grid (tray at 100%): every
+       bracket edge and the dot sit on whole pixels, so nothing blurs. -->
+  <defs>
+    <linearGradient id="tile" x1="0.15" y1="0" x2="0.85" y2="1">
+      <stop offset="0" stop-color="#A78BFA"/>
+      <stop offset="1" stop-color="#7C3AED"/>
+    </linearGradient>
+  </defs>
+  <rect x="0" y="0" width="16" height="16" rx="4" fill="url(#tile)" shape-rendering="geometricPrecision"/>
+  <g fill="#FFFFFF">
+    <!-- top-left -->
+    <rect x="3" y="3" width="4" height="2"/><rect x="3" y="3" width="2" height="4"/>
+    <!-- top-right -->
+    <rect x="9" y="3" width="4" height="2"/><rect x="11" y="3" width="2" height="4"/>
+    <!-- bottom-right -->
+    <rect x="9" y="11" width="4" height="2"/><rect x="11" y="9" width="2" height="4"/>
+    <!-- bottom-left -->
+    <rect x="3" y="11" width="4" height="2"/><rect x="3" y="9" width="2" height="4"/>
+    <!-- center -->
+    <rect x="7" y="7" width="2" height="2"/>
+  </g>
+</svg>
