@@ -3,6 +3,7 @@ name = "printai_editor"
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 
 [dependencies]
 ab_glyph = "0.2.33"

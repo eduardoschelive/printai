@@ -1,87 +1,93 @@
-# printaí
+<p align="center">
+  <img src="assets/icon/printai.svg" width="96" alt="printaí icon">
+</p>
 
-A screenshot tool for Windows that lives in the system tray.
+<h1 align="center">printaí</h1>
 
-Press **PrintScreen**: the screen freezes under a dimmed overlay. Pick a mode in the bar at the top (or press **1**, **2**, **3**); the last mode used is remembered.
+<p align="center">A small screenshot tool for Windows. Press PrintScreen, grab a piece of the screen, scribble on it, paste it somewhere.</p>
 
-| Mode | How to select |
+---
+
+I wanted something that opens the instant I hit PrintScreen, lets me draw an arrow or a box without opening another app, and then gets out of the way. So I wrote my own. It sits in the tray, takes over the PrintScreen key, and that's about it.
+
+The name is a Brazilian thing: "printa aí" is roughly "screenshot that".
+
+## What it does
+
+Press **PrintScreen** and the screen freezes under a dim overlay. From there:
+
+- **Pick what to capture.** A bar at the top switches between *Area* (drag a rectangle), *Screen* (click a monitor) and *All screens* (everything, laid out like your monitors are). Keys **1**, **2** and **3** do the same.
+- **Draw on it.** Rectangles, ellipses, lines, arrows, a pen and text. Hold **Shift** for squares, circles and straight lines. Lines and arrows bend when you drag their middle handle, and double-clicking any shape lets you write in the middle of it.
+- **Copy or save.** **Enter** or **Ctrl+C** copies to the clipboard (that's the main thing). **Ctrl+S** saves a PNG, **Ctrl+Shift+S** asks where.
+
+A few other things that turned out to matter:
+
+- Selections can cross monitors, and you can move them around after drawing.
+- Pressing PrintScreen again while the overlay is open grabs a fresh image and keeps your selection.
+- It remembers your last color, width and capture mode.
+- Win+PrtSc and Alt+PrtSc are left alone, so the Windows ones still work.
+
+### Shortcuts
+
+| Key | What it does |
 |---|---|
-| **Area** | Drag a rectangle. Drag again to replace it. |
-| **Screen** | Click a monitor to capture all of it. |
-| **All screens** | Click to capture every monitor in one image, laid out as they are arranged; gaps between monitors are transparent. |
-
-After selecting, an editing bar appears next to the selection:
-
-| Button | Shortcut | What it does |
-|---|---|---|
-| Move | **V** | Drag a drawing to move it, or drag elsewhere to move the selection (drawings come along). Click a line or arrow to get its handles: drag an end to reposition it (**Shift** snaps to 45°), drag the middle one to curve it. Double-click a rectangle, ellipse, line or arrow to write text in its middle (lines and arrows break around it), or double-click text to edit it. |
-| Rectangle, Ellipse, Line, Arrow, Pen | **R**, **E**, **L**, **A**, **P** | Draw over the selection; hold **Shift** for squares, circles and straight (45°) lines and arrows |
-| Text | **T** | Click and type (Enter for a new line, Esc or click elsewhere to finish); size follows the width. Click existing text to edit it. |
-| Color, Width | | Pick the color and stroke width for new drawings |
-| Undo, Redo | **Ctrl+Z**, **Ctrl+Y** / **Ctrl+Shift+Z** | Step through the drawings |
-| Cancel | **Esc**, right click | Close without copying |
-| Save | **Ctrl+S** | Save a PNG to `Pictures\Screenshots` or the folder set in Settings (**Ctrl+Shift+S** asks where) |
-| Copy | **Enter**, **Ctrl+C** | Copy to the clipboard |
-
-A selection can span monitors. **PrintScreen again** while the overlay is open refreshes the frozen image and keeps your selection.
-
-- **Left click on the tray icon** does the same as PrintScreen.
-- **Right click on the tray icon** opens the menu: *Take screenshot*, *Settings…*, *Quit*.
-- **Win+PrtSc and Alt+PrtSc** keep their normal Windows behavior.
+| **V** | Move tool: drag drawings, or drag the selection itself |
+| **R**, **E**, **L**, **A**, **P**, **T** | Rectangle, ellipse, line, arrow, pen, text |
+| **Shift** while drawing | Squares, circles, 45° lines |
+| **Ctrl+Z** / **Ctrl+Y** | Undo / redo |
+| **Enter**, **Ctrl+C** | Copy and close |
+| **Ctrl+S** / **Ctrl+Shift+S** | Save / save as |
+| **Esc**, right click | Cancel |
 
 ### Settings
 
-*Settings…* in the tray menu opens the settings window. Changes apply right away.
+Right click the tray icon and pick *Settings…*. There you can make it start with Windows, choose which mode it opens in, set the default color and width, change the folder screenshots are saved to, and a couple of smaller things. Changes apply right away, there's no save button.
 
-| Section | What you can change |
-|---|---|
-| General | Start with Windows; fix the PrintScreen conflict with Snipping Tool |
-| Capture | The mode a capture opens in (or the last one used); the hints at the bottom of the screen |
-| Drawing | The color and width drawings start with, and whether the last ones used are remembered |
-| Saving | The folder Save writes to; whether Save also copies to the clipboard |
+If you turn on *Start with Windows*, printaí adds its own entry under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` pointing at wherever the `.exe` is right now. So put it somewhere permanent first.
 
-*Start with Windows* adds a `printai` entry pointing at the running `printai.exe` under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (and removes it when turned off), so keep the executable in a permanent folder.
+## Install
 
-## Build
+There are no releases yet, so for now you build it yourself (see below) and run `printai.exe`. There's no installer and it doesn't need one: drop the exe in a folder, run it, and it shows up in the tray.
 
-Developed in WSL2 and cross-compiled to Windows with the GNU toolchain (`mingw-w64` must be installed). The Rust toolchain and target come from `rust-toolchain.toml`.
+### The Snipping Tool thing
+
+On Windows 11, PrintScreen opens Snipping Tool by default, and an app can't block that from a keyboard hook. The first time printaí notices, it asks whether it should turn that option off for you. You can also do it later from the tray menu, from *Settings > General*, or by hand in *Windows Settings > Accessibility > Keyboard > Use the Print screen key to open screen capture*.
+
+## Building
+
+I work in WSL2 and cross-compile to Windows with the GNU toolchain, so you need `mingw-w64` installed. The Rust version and target are pinned in `rust-toolchain.toml`, so `rustup` picks them up on its own.
 
 ```sh
 cargo build --release --target x86_64-pc-windows-gnu
 ```
 
-The executable is `target/x86_64-pc-windows-gnu/release/printai.exe`.
+The exe ends up in `target/x86_64-pc-windows-gnu/release/printai.exe`.
 
 Tests:
 
 ```sh
-cargo test -p printai_editor                       # portable editor, runs on Linux
-cargo test --workspace --target x86_64-pc-windows-gnu  # everything, runs on Windows via WSL interop
+cargo test -p printai_editor                           # the editor, runs anywhere
+cargo test --workspace --target x86_64-pc-windows-gnu  # everything, needs Windows (WSL interop works)
 ```
 
-## Icon
+### How the code is laid out
 
-The app icon is drawn in SVG under `assets/icon/`: `printai.svg` (32 px and up), `printai-small.svg` (20–24 px) and `printai-16.svg` (16 px, fitted to the pixel grid). After changing them, regenerate the multi-size `printai.ico` that gets embedded into the executable:
+- `crates/editor` is everything you see: the overlay, selection, drawings, the settings screen and the PNG export. It's built on egui and winit and doesn't touch any Windows API, so it builds and tests on Linux.
+- `src/` is the app itself, and `src/platform/` holds the Windows-specific parts: the keyboard hook, tray, screen capture, clipboard and registry.
+- `tools/icon` regenerates `assets/icon/printai.ico` from the SVGs next to it (`cargo run -p printai-icon`).
 
-```sh
-cargo run -p printai-icon                 # writes assets/icon/printai.ico
-cargo run -p printai-icon -- preview.png  # also writes a preview sheet
-```
-
-## Files
+## Where things are
 
 | What | Where |
 |---|---|
-| Settings | `%APPDATA%\printai\config.txt` (brought over from `%APPDATA%\screenxoter` the first time, from when the app was called screenxoter) |
+| Settings | `%APPDATA%\printai\config.txt` |
 | Log | `%APPDATA%\printai\printai.log` |
-| Saved screenshots | `Pictures\Screenshots\printai-YYYY-MM-DD_HH-MM-SS.png`, or the folder chosen in Settings |
+| Screenshots | `Pictures\Screenshots`, unless you picked another folder |
 
-## Troubleshooting
+If PrintScreen does nothing, the log is the first place to look. Only one copy runs at a time, so a second one just quits.
 
-**Snipping Tool opens together with printaí.** Windows 11 opens Snipping Tool on PrintScreen by default, and a keyboard hook can't stop it. When printaí detects this it offers to turn that option off for you (you can also use *Fix PrintScreen conflict…* in the tray menu, or *Fix it* in Settings > General). To do it by hand, turn off *Use the Print screen key to open screen capture* in Settings > Accessibility > Keyboard.
+## License
 
-**Nothing happens on PrintScreen.** Check the log file above. Only one printaí runs at a time; a second one exits immediately.
-
-## Credits
+MIT, see [LICENSE](LICENSE).
 
 Text drawings use [Inter](https://rsms.me/inter/) SemiBold by The Inter Project Authors, under the SIL Open Font License 1.1 (`crates/editor/assets/Inter-LICENSE.txt`).
