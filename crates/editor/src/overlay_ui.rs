@@ -955,7 +955,7 @@ fn paint(
     }
 
     // Hint fades in whenever its text changes.
-    if controls_here && !desk.is_busy() {
+    if controls_here && desk.show_hints() && !desk.is_busy() {
         let text = hint(mode, desk.has_selection());
         let since = match state.hint {
             Some((current, since)) if current == text => since,

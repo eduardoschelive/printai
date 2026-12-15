@@ -90,6 +90,8 @@ pub struct Desktop {
     dragging_handle: Option<(usize, Handle, Pos2, Pos2)>,
     /// An arrow whose label is being typed, and its label before.
     editing_label: Option<(usize, String)>,
+    /// Show the hint under the mode bar (a setting).
+    show_hints: bool,
     /// The monitor showing the mode bar and hint: where PrintScreen was
     /// pressed (the cursor's monitor), else the first one.
     controls: usize,
@@ -127,6 +129,7 @@ impl Desktop {
             picked: None,
             dragging_handle: None,
             editing_label: None,
+            show_hints: true,
             lit,
             revision: 0,
         }
@@ -146,6 +149,15 @@ impl Desktop {
             })
             .collect();
         Self::new(rects, mode, cursor.map(|(x, y)| pos2(x as f32, y as f32)))
+    }
+
+    pub fn show_hints(&self) -> bool {
+        self.show_hints
+    }
+
+    pub fn set_show_hints(&mut self, on: bool) {
+        self.show_hints = on;
+        self.changed();
     }
 
     pub fn controls_monitor(&self) -> usize {

@@ -36,6 +36,7 @@ pub enum SnippingAnswer {
 
 /// Shown for a moment after Save, before the overlay closes.
 const SAVED_TOAST: &str = "Saved to Pictures\\Screenshots";
+const SAVED_TOAST_CUSTOM: &str = "Saved";
 
 const SNIPPING_TITLE: &str = "printaí";
 const SNIPPING_QUESTION: &str = "Windows is set to open Snipping Tool when you press Print Screen, so both open at the same time.\n\nTurn that off so Print Screen opens only printaí?\n\nYou can turn it back on any time in Settings > Accessibility > Keyboard.";
@@ -87,12 +88,24 @@ pub fn initial_style(config: &Config) -> Style {
 /// Records `style` as the one to start with next time; true if it changed.
 pub fn remember_style(config: &mut Config, style: Style) -> bool {
     let (color, width) = (Some(style.rgb()), Some(style.width));
-    if config.draw_color == color && config.draw_width == width {
+    if !config.remember_style || (config.draw_color == color && config.draw_width == width) {
         return false;
     }
     config.draw_color = color;
     config.draw_width = width;
     true
+}
+
+/// The mode the overlay opens in: the one chosen in Settings, else the last
+/// one used.
+pub fn initial_mode(config: &Config) -> CaptureMode {
+    config.start_mode.unwrap_or(config.capture_mode)
+}
+
+/// Where Save writes: the folder chosen in Settings, else
+/// Pictures\Screenshots.
+pub fn save_folder(config: &Config) -> Option<PathBuf> {
+    config.save_dir.clone().or_else(save::default_dir)
 }
 
 /// Gives each overlay (by monitor position) its capture: exact position
@@ -255,10 +268,11 @@ impl App {
         let cursor = platform::cursor_position();
         self.desk = Desktop::from_pixels(
             &self.overlay_monitor_keys(),
-            self.config.capture_mode,
+            initial_mode(&self.config),
             cursor,
         );
         self.desk.set_style(initial_style(&self.config));
+        self.desk.set_show_hints(self.config.show_hints);
         let now = self.now();
         for (index, (overlay, image)) in self.overlays.iter_mut().zip(&session).enumerate() {
             let (p, s) = (overlay.monitor_position(), overlay.monitor_size());
@@ -356,7 +370,14 @@ impl App {
         let annotations: Vec<_> = self.desk.annotations().iter().cloned().collect();
         let (flash, toast) = match action {
             Action::Copy => (Some(rect), None),
-            Action::Save => (Some(rect), Some(SAVED_TOAST)),
+            Action::Save => {
+                let toast = if self.config.save_dir.is_some() {
+                    SAVED_TOAST_CUSTOM
+                } else {
+                    SAVED_TOAST
+                };
+                (Some(rect), Some(toast))
+            }
             Action::SaveAs => (None, None),
         };
         let Some(captures) = self.close_selection(flash, toast) else {
@@ -367,6 +388,10 @@ impl App {
             .zip(captures)
             .filter_map(|(pos, capture)| capture.map(|c| (pos, c)))
             .collect();
+        let target = ExportTarget {
+            save_dir: save_folder(&self.config),
+            copy_on_save: self.config.copy_on_save,
+        };
         let spawned = std::thread::Builder::new()
             .name("export".into())
             .spawn(move || {
@@ -374,7 +399,7 @@ impl App {
                     parts.iter().map(|(p, c)| (*p, c)).collect();
                 let image = crop_desktop(&refs, rect);
                 let image = Session::new(image, (rect.x, rect.y), annotations).export();
-                export(&image, action);
+                export(&image, action, &target);
             });
         if let Err(e) = spawned {
             log::error!("starting export thread: {e}");
@@ -432,29 +457,38 @@ impl App {
     }
 }
 
+/// Where and how the export thread saves, from the settings.
+struct ExportTarget {
+    save_dir: Option<PathBuf>,
+    copy_on_save: bool,
+}
+
 /// Runs on a worker thread: copies or saves the finished image.
-fn export(image: &RgbaImage, action: Action) {
+fn export(image: &RgbaImage, action: Action, target: &ExportTarget) {
     let now = chrono::Local::now().naive_local();
-    match action {
-        Action::Copy => {
-            if let Err(e) = clipboard::copy_image(image) {
-                log::error!("{e}");
-            }
+    let copy = |image: &RgbaImage| {
+        if let Err(e) = clipboard::copy_image(image) {
+            log::error!("{e}");
         }
+    };
+    match action {
+        Action::Copy => copy(image),
         Action::Save => {
-            let Some(dir) = save::default_dir() else {
-                log::error!("no Pictures folder to save the screenshot in");
+            if target.copy_on_save {
+                copy(image);
+            }
+            let Some(dir) = &target.save_dir else {
+                log::error!("no folder to save the screenshot in");
                 return;
             };
-            match save::save_png(image, &dir, now) {
+            match save::save_png(image, dir, now) {
                 Ok(path) => log::info!("saved {}", path.display()),
                 Err(e) => log::error!("saving screenshot to {}: {e}", dir.display()),
             }
         }
         Action::SaveAs => {
-            let dir = save::default_dir();
             let name = save::screenshot_file_name(now, 0);
-            let Some(path) = save::ask_save_path(dir.as_deref(), &name) else {
+            let Some(path) = save::ask_save_path(target.save_dir.as_deref(), &name) else {
                 return; // The user closed the dialog.
             };
             match save::save_png_to(image, &path) {
@@ -598,6 +632,40 @@ mod tests {
         assert_eq!(initial_style(&config), green_thick);
         // Nothing changed: nothing to save.
         assert!(!remember_style(&mut config, green_thick));
+    }
+
+    #[test]
+    fn the_overlay_opens_in_the_chosen_mode_or_the_last_one() {
+        let mut config = Config {
+            capture_mode: CaptureMode::AllScreens,
+            ..Config::default()
+        };
+        assert_eq!(initial_mode(&config), CaptureMode::AllScreens);
+        config.start_mode = Some(CaptureMode::Screen);
+        assert_eq!(initial_mode(&config), CaptureMode::Screen);
+    }
+
+    #[test]
+    fn the_style_is_not_remembered_when_that_is_turned_off() {
+        let mut config = Config {
+            remember_style: false,
+            ..Config::default()
+        };
+        assert!(!remember_style(
+            &mut config,
+            Style::from_parts([1, 2, 3], 10.0)
+        ));
+        assert_eq!(config.draw_color, None);
+    }
+
+    #[test]
+    fn saving_goes_to_the_chosen_folder() {
+        let config = Config {
+            save_dir: Some(PathBuf::from("D:\\Prints")),
+            ..Config::default()
+        };
+        assert_eq!(save_folder(&config), Some(PathBuf::from("D:\\Prints")));
+        assert_eq!(save_folder(&Config::default()), save::default_dir());
     }
 
     #[test]

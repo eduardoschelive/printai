@@ -3,7 +3,7 @@
 use printai_editor::overlay_ui::CaptureMode;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     /// The user said no to turning off Snipping Tool's PrintScreen option.
     pub snipping_prompt_dismissed: bool,
@@ -12,6 +12,32 @@ pub struct Config {
     /// The last drawing color (RGB) and stroke width, reused next time.
     pub draw_color: Option<[u8; 3]>,
     pub draw_width: Option<f32>,
+    /// The mode the overlay opens in; `None` means the last one used.
+    pub start_mode: Option<CaptureMode>,
+    /// Show the hint under the mode bar.
+    pub show_hints: bool,
+    /// Make the style last used the next default.
+    pub remember_style: bool,
+    /// Where Save writes; `None` means Pictures\Screenshots.
+    pub save_dir: Option<PathBuf>,
+    /// Save also copies to the clipboard.
+    pub copy_on_save: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            snipping_prompt_dismissed: false,
+            capture_mode: CaptureMode::default(),
+            draw_color: None,
+            draw_width: None,
+            start_mode: None,
+            show_hints: true,
+            remember_style: true,
+            save_dir: None,
+            copy_on_save: false,
+        }
+    }
 }
 
 /// Parses `key = value` lines. Blank lines, `#` comments, unknown keys and
@@ -50,6 +76,33 @@ pub fn parse(text: &str) -> Config {
                     config.capture_mode = mode;
                 }
             }
+            "start_mode" => {
+                if value == "last" {
+                    config.start_mode = None;
+                } else if let Some(mode) = CaptureMode::from_key(value) {
+                    config.start_mode = Some(mode);
+                }
+            }
+            "show_hints" => {
+                if let Ok(on) = value.parse() {
+                    config.show_hints = on;
+                }
+            }
+            "remember_style" => {
+                if let Ok(on) = value.parse() {
+                    config.remember_style = on;
+                }
+            }
+            "save_dir" => {
+                if !value.is_empty() {
+                    config.save_dir = Some(PathBuf::from(value));
+                }
+            }
+            "copy_on_save" => {
+                if let Ok(on) = value.parse() {
+                    config.copy_on_save = on;
+                }
+            }
             _ => {}
         }
     }
@@ -67,6 +120,14 @@ pub fn render(config: &Config) -> String {
     }
     if let Some(width) = config.draw_width {
         out += &format!("draw_width = {width}\n");
+    }
+    let start = config.start_mode.map_or("last", CaptureMode::key);
+    out += &format!(
+        "start_mode = {start}\nshow_hints = {}\nremember_style = {}\ncopy_on_save = {}\n",
+        config.show_hints, config.remember_style, config.copy_on_save
+    );
+    if let Some(dir) = &config.save_dir {
+        out += &format!("save_dir = {}\n", dir.display());
     }
     out
 }
@@ -156,12 +217,38 @@ mod tests {
     }
 
     #[test]
+    fn defaults_show_hints_and_remember_the_style() {
+        let config = Config::default();
+        assert!(config.show_hints && config.remember_style);
+        assert!(!config.copy_on_save);
+        assert_eq!((config.start_mode, config.save_dir.clone()), (None, None));
+        assert_eq!(parse(""), config);
+    }
+
+    #[test]
+    fn parse_settings_screen_options() {
+        let config = parse(
+            "start_mode = screen\nshow_hints = false\nremember_style = false\n\
+             save_dir = D:\\Prints\\Jogo\ncopy_on_save = true",
+        );
+        assert_eq!(config.start_mode, Some(CaptureMode::Screen));
+        assert!(!config.show_hints && !config.remember_style && config.copy_on_save);
+        assert_eq!(config.save_dir, Some(PathBuf::from("D:\\Prints\\Jogo")));
+        assert_eq!(parse("start_mode = last").start_mode, None);
+    }
+
+    #[test]
     fn render_roundtrips_every_field() {
         let config = Config {
             snipping_prompt_dismissed: true,
             capture_mode: CaptureMode::Screen,
             draw_color: Some([139, 92, 246]),
             draw_width: Some(3.0),
+            start_mode: Some(CaptureMode::AllScreens),
+            show_hints: false,
+            remember_style: false,
+            save_dir: Some(PathBuf::from("D:\\Prints")),
+            copy_on_save: true,
         };
         assert_eq!(parse(&render(&config)), config);
     }
