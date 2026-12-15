@@ -1,0 +1,111 @@
+//! The settings window: borderless (the screen draws its own title bar),
+//! fixed size, centered on the primary monitor. Created when opened from the
+//! tray and dropped when closed, so it costs nothing the rest of the time.
+
+use crate::gl_window::GlWindow;
+use crate::settings_ui::{SettingsAction, SettingsModel, SettingsState, WINDOW_SIZE, settings_ui};
+use winit::dpi::{LogicalSize, PhysicalPosition};
+use winit::event::WindowEvent;
+use winit::event_loop::ActiveEventLoop;
+use winit::window::{Window, WindowId};
+
+pub struct SettingsWindow {
+    gl: GlWindow,
+    state: SettingsState,
+    /// Shown after its first frame is painted, so it never flashes empty.
+    shown: bool,
+}
+
+impl SettingsWindow {
+    /// Creates the window, hidden until its first frame; `font` is the UI
+    /// font file, if any.
+    pub fn new(event_loop: &ActiveEventLoop, font: Option<&[u8]>) -> Result<Self, String> {
+        let size = LogicalSize::new(f64::from(WINDOW_SIZE[0]), f64::from(WINDOW_SIZE[1]));
+        let mut attributes = Window::default_attributes()
+            .with_title("printaí Settings")
+            .with_decorations(false)
+            .with_resizable(false)
+            .with_inner_size(size)
+            .with_visible(false);
+        if let Some(monitor) = event_loop
+            .primary_monitor()
+            .or_else(|| event_loop.available_monitors().next())
+        {
+            let physical = size.to_physical::<i32>(monitor.scale_factor());
+            let (p, s) = (monitor.position(), monitor.size());
+            attributes = attributes.with_position(PhysicalPosition::new(
+                p.x + (s.width as i32 - physical.width) / 2,
+                p.y + (s.height as i32 - physical.height) / 2,
+            ));
+        }
+        let gl = GlWindow::new(event_loop, attributes, font, true)?;
+        gl.window().request_redraw();
+        Ok(Self {
+            gl,
+            state: SettingsState::default(),
+            shown: false,
+        })
+    }
+
+    pub fn id(&self) -> WindowId {
+        self.gl.window().id()
+    }
+
+    pub fn window(&self) -> &Window {
+        self.gl.window()
+    }
+
+    /// Brings the window back to the front (opened again from the tray).
+    pub fn raise(&self) {
+        let window = self.gl.window();
+        window.set_minimized(false);
+        window.focus_window();
+    }
+
+    /// Asks for a frame, e.g. because the model changed.
+    pub fn request_redraw(&self) {
+        self.gl.window().request_redraw();
+    }
+
+    /// Handles a window event; returns what the user did.
+    pub fn on_window_event(
+        &mut self,
+        event: &WindowEvent,
+        model: &SettingsModel,
+        now: f64,
+    ) -> Vec<SettingsAction> {
+        match event {
+            WindowEvent::CloseRequested => vec![SettingsAction::Close],
+            WindowEvent::Resized(size) => {
+                self.gl.resize(*size);
+                Vec::new()
+            }
+            WindowEvent::RedrawRequested => self.redraw(model, now),
+            _ => {
+                if self.gl.on_window_event(event) {
+                    self.gl.window().request_redraw();
+                }
+                Vec::new()
+            }
+        }
+    }
+
+    fn redraw(&mut self, model: &SettingsModel, now: f64) -> Vec<SettingsAction> {
+        let mut actions = Vec::new();
+        let state = &mut self.state;
+        if !self
+            .gl
+            .frame(|ui| actions = settings_ui(ui, state, model, now), true)
+        {
+            return actions;
+        }
+        if !self.shown {
+            self.shown = true;
+            self.gl.window().set_visible(true);
+        }
+        if self.gl.wants_repaint() {
+            self.gl.window().request_redraw();
+        }
+        actions
+    }
+}

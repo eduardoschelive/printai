@@ -377,6 +377,125 @@ pub fn focus_overlay(window: &winit::window::Window) {
     }
 }
 
+const RUN_KEY: windows::core::PCWSTR =
+    windows::core::w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+const RUN_VALUE: windows::core::PCWSTR = windows::core::w!("printai");
+
+/// printaí's command under the current user's Run key, if any.
+pub(crate) fn read_run_value() -> Option<String> {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
+    let mut buf = [0u16; 1024];
+    let mut size = std::mem::size_of_val(&buf) as u32;
+    // SAFETY: `buf`/`size` are valid for writes and `size` is the buffer's byte length.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            RUN_KEY,
+            RUN_VALUE,
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut size),
+        )
+    };
+    if status.is_err() {
+        return None;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some(String::from_utf16_lossy(&buf[..len]))
+}
+
+/// Writes (`Some`) or removes (`None`) printaí's command under the Run key.
+pub(crate) fn write_run_value(command: Option<&str>) -> Result<(), String> {
+    use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+    use windows::Win32::System::Registry::{
+        HKEY_CURRENT_USER, REG_SZ, RegDeleteKeyValueW, RegSetKeyValueW,
+    };
+    let status = match command {
+        Some(command) => {
+            let wide: Vec<u16> = command.encode_utf16().chain(Some(0)).collect();
+            // SAFETY: writes a NUL-terminated UTF-16 string with its exact byte size.
+            unsafe {
+                RegSetKeyValueW(
+                    HKEY_CURRENT_USER,
+                    RUN_KEY,
+                    RUN_VALUE,
+                    REG_SZ.0,
+                    Some(wide.as_ptr().cast()),
+                    (wide.len() * 2) as u32,
+                )
+            }
+        }
+        // SAFETY: removes one named value under a static key path.
+        None => match unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE) } {
+            e if e == ERROR_FILE_NOT_FOUND => return Ok(()),
+            e => e,
+        },
+    };
+    status
+        .ok()
+        .map_err(|e| format!("updating the startup entry: {e}"))
+}
+
+/// Opens `dir` in Explorer.
+pub fn open_folder(dir: &std::path::Path) {
+    if let Err(e) = std::fs::create_dir_all(dir).and_then(|()| {
+        std::process::Command::new("explorer")
+            .arg(dir)
+            .spawn()
+            .map(drop)
+    }) {
+        log::error!("opening {}: {e}", dir.display());
+    }
+}
+
+/// Shows the system folder picker; blocks until it closes.
+pub fn pick_folder(start: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
+    let mut dialog = rfd::FileDialog::new().set_title("Where to save screenshots");
+    if let Some(start) = start {
+        dialog = dialog.set_directory(start);
+    }
+    dialog.pick_folder()
+}
+
+/// Windows 11 touches for the settings window: rounded corners, the dark
+/// title-bar theme, and the app icon in the taskbar.
+pub fn tweak_settings_window(window: &winit::window::Window) {
+    use windows::Win32::Graphics::Dwm::{
+        DWM_WINDOW_CORNER_PREFERENCE, DWMWA_USE_IMMERSIVE_DARK_MODE,
+        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
+    };
+    use winit::platform::windows::{IconExtWindows, WindowExtWindows};
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    if let Ok(icon) = winit::window::Icon::from_resource(1, None) {
+        window.set_window_icon(Some(icon.clone()));
+        window.set_taskbar_icon(Some(icon));
+    }
+    let hwnd = match window.window_handle().map(|h| h.as_raw()) {
+        Ok(RawWindowHandle::Win32(h)) => windows::Win32::Foundation::HWND(h.hwnd.get() as *mut _),
+        _ => return,
+    };
+    let round = DWMWCP_ROUND;
+    let dark = windows::core::BOOL::from(true);
+    // SAFETY: `hwnd` is live; each attribute gets a pointer to a value of the
+    // type it expects, with its exact size.
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&raw const round).cast(),
+            std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&raw const dark).cast(),
+            std::mem::size_of::<windows::core::BOOL>() as u32,
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

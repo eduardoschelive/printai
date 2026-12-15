@@ -7,6 +7,7 @@ const ICON_SIZE: u32 = 32;
 
 pub struct Tray {
     pub take_id: MenuId,
+    pub settings_id: MenuId,
     pub fix_id: MenuId,
     pub quit_id: MenuId,
     fix_item: MenuItem,
@@ -24,10 +25,11 @@ impl Tray {
 /// Builds the tray icon. Must run after the event loop has started.
 pub fn create_tray(show_fix: bool) -> Result<Tray, String> {
     let take = MenuItem::new("Take screenshot", true, None);
+    let settings = MenuItem::new("Settings…", true, None);
     let fix = MenuItem::new("Fix PrintScreen conflict…", true, None);
     let quit = MenuItem::new("Quit", true, None);
     let menu = Menu::new();
-    menu.append(&take)
+    menu.append_items(&[&take, &settings])
         .map_err(|e| format!("building tray menu: {e}"))?;
     if show_fix {
         menu.append(&fix)
@@ -57,6 +59,7 @@ pub fn create_tray(show_fix: bool) -> Result<Tray, String> {
 
     Ok(Tray {
         take_id: take.id().clone(),
+        settings_id: settings.id().clone(),
         fix_id: fix.id().clone(),
         quit_id: quit.id().clone(),
         fix_item: fix,

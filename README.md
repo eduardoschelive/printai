@@ -20,14 +20,27 @@ After selecting, an editing bar appears next to the selection:
 | Color, Width | | Pick the color and stroke width for new drawings |
 | Undo, Redo | **Ctrl+Z**, **Ctrl+Y** / **Ctrl+Shift+Z** | Step through the drawings |
 | Cancel | **Esc**, right click | Close without copying |
-| Save | **Ctrl+S** | Save a PNG to `Pictures\Screenshots` (**Ctrl+Shift+S** asks where) |
+| Save | **Ctrl+S** | Save a PNG to `Pictures\Screenshots` or the folder set in Settings (**Ctrl+Shift+S** asks where) |
 | Copy | **Enter**, **Ctrl+C** | Copy to the clipboard |
 
 A selection can span monitors. **PrintScreen again** while the overlay is open refreshes the frozen image and keeps your selection.
 
 - **Left click on the tray icon** does the same as PrintScreen.
-- **Right click on the tray icon** opens the menu: *Take screenshot*, *Quit*.
+- **Right click on the tray icon** opens the menu: *Take screenshot*, *Settings…*, *Quit*.
 - **Win+PrtSc and Alt+PrtSc** keep their normal Windows behavior.
+
+### Settings
+
+*Settings…* in the tray menu opens the settings window. Changes apply right away.
+
+| Section | What you can change |
+|---|---|
+| General | Start with Windows; fix the PrintScreen conflict with Snipping Tool |
+| Capture | The mode a capture opens in (or the last one used); the hints at the bottom of the screen |
+| Drawing | The color and width drawings start with, and whether the last ones used are remembered |
+| Saving | The folder Save writes to; whether Save also copies to the clipboard |
+
+*Start with Windows* adds a `printai` entry pointing at the running `printai.exe` under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (and removes it when turned off), so keep the executable in a permanent folder.
 
 ## Build
 
@@ -61,11 +74,11 @@ cargo run -p printai-icon -- preview.png  # also writes a preview sheet
 |---|---|
 | Settings | `%APPDATA%\printai\config.txt` (brought over from `%APPDATA%\screenxoter` the first time, from when the app was called screenxoter) |
 | Log | `%APPDATA%\printai\printai.log` |
-| Saved screenshots | `Pictures\Screenshots\printai-YYYY-MM-DD_HH-MM-SS.png` |
+| Saved screenshots | `Pictures\Screenshots\printai-YYYY-MM-DD_HH-MM-SS.png`, or the folder chosen in Settings |
 
 ## Troubleshooting
 
-**Snipping Tool opens together with printaí.** Windows 11 opens Snipping Tool on PrintScreen by default, and a keyboard hook can't stop it. When printaí detects this it offers to turn that option off for you (you can also use *Fix PrintScreen conflict…* in the tray menu). To do it by hand, turn off *Use the Print screen key to open screen capture* in Settings > Accessibility > Keyboard.
+**Snipping Tool opens together with printaí.** Windows 11 opens Snipping Tool on PrintScreen by default, and a keyboard hook can't stop it. When printaí detects this it offers to turn that option off for you (you can also use *Fix PrintScreen conflict…* in the tray menu, or *Fix it* in Settings > General). To do it by hand, turn off *Use the Print screen key to open screen capture* in Settings > Accessibility > Keyboard.
 
 **Nothing happens on PrintScreen.** Check the log file above. Only one printaí runs at a time; a second one exits immediately.
 

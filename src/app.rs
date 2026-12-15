@@ -2,7 +2,7 @@
 //! clipboard and saving together on the winit event loop.
 
 use crate::config::{self, Config};
-use crate::platform::{self, capture, clipboard, save, snipping, tray};
+use crate::platform::{self, autostart, capture, clipboard, save, snipping, tray};
 use image::RgbaImage;
 use printai_editor::annotation::Style;
 use printai_editor::compose::crop_desktop;
@@ -10,6 +10,8 @@ use printai_editor::desktop::{DeskRect, Desktop};
 use printai_editor::overlay_ui::{Action, CaptureMode, OverlayOutcome};
 use printai_editor::overlay_window::{OverlayWindow, overlay_window_size};
 use printai_editor::session::Session;
+use printai_editor::settings_ui::{SettingsAction, SettingsModel};
+use printai_editor::settings_window::SettingsWindow;
 use std::path::PathBuf;
 use std::time::Instant;
 use tray_icon::TrayIconEvent;
@@ -26,6 +28,8 @@ pub enum AppEvent {
     Menu(MenuEvent),
     /// The user answered the Snipping Tool conflict question.
     SnippingAnswer(SnippingAnswer),
+    /// The folder picker opened from Settings closed (`None`: cancelled).
+    SaveFolderPicked(Option<PathBuf>),
 }
 
 pub enum SnippingAnswer {
@@ -151,6 +155,14 @@ pub struct App {
     /// One clock for every overlay's animations.
     clock: Instant,
     started: bool,
+    /// The settings window, while open.
+    settings: Option<SettingsWindow>,
+    /// Snipping Tool also opens on PrintScreen.
+    snipping_conflict: bool,
+    /// printaí starts with Windows (read when Settings opens).
+    autostart: bool,
+    /// The folder picker is open; don't open a second one.
+    picking_folder: bool,
 }
 
 impl App {
@@ -170,6 +182,10 @@ impl App {
             desk: Desktop::from_pixels(&[], CaptureMode::Area, None),
             clock: Instant::now(),
             started: false,
+            settings: None,
+            snipping_conflict: false,
+            autostart: false,
+            picking_folder: false,
         }
     }
 
@@ -429,9 +445,35 @@ impl App {
         }
     }
 
+    /// Turns off Snipping Tool's PrintScreen option without asking: the user
+    /// just pressed "Fix it" in Settings.
+    fn fix_snipping(&self) {
+        let proxy = self.proxy.clone();
+        let spawned = std::thread::Builder::new()
+            .name("snipping-fix".into())
+            .spawn(move || {
+                let answer = match platform::disable_snipping_printscreen() {
+                    Ok(()) => {
+                        log::info!("turned off Snipping Tool's PrintScreen option");
+                        SnippingAnswer::Fixed
+                    }
+                    Err(e) => {
+                        log::error!("{e}");
+                        SnippingAnswer::FixFailed
+                    }
+                };
+                let _ = proxy.send_event(AppEvent::SnippingAnswer(answer));
+            });
+        if let Err(e) = spawned {
+            log::error!("starting the Snipping Tool fix: {e}");
+        }
+    }
+
     fn on_snipping_answer(&mut self, answer: SnippingAnswer) {
         match answer {
             SnippingAnswer::Fixed => {
+                self.snipping_conflict = false;
+                self.redraw_settings();
                 if let Some(tray) = &self.tray {
                     tray.remove_fix_item();
                 }
@@ -446,6 +488,141 @@ impl App {
                 self.store_config();
             }
         }
+    }
+
+    /// Opens Settings, or brings it to the front when it is already open.
+    fn open_settings(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(window) = &self.settings {
+            window.raise();
+            return;
+        }
+        self.autostart = autostart::is_enabled();
+        match SettingsWindow::new(event_loop, self.font.as_deref()) {
+            Ok(window) => {
+                platform::tweak_settings_window(window.window());
+                self.settings = Some(window);
+            }
+            Err(e) => log::error!("opening settings: {e}"),
+        }
+    }
+
+    fn redraw_settings(&self) {
+        if let Some(window) = &self.settings {
+            window.request_redraw();
+        }
+    }
+
+    /// What the settings screen shows.
+    fn settings_model(&self) -> SettingsModel {
+        SettingsModel {
+            autostart: self.autostart,
+            snipping_conflict: self.snipping_conflict,
+            start_mode: self.config.start_mode,
+            show_hints: self.config.show_hints,
+            style: initial_style(&self.config),
+            remember_style: self.config.remember_style,
+            save_dir: save_folder(&self.config)
+                .map(|dir| dir.display().to_string())
+                .unwrap_or_default(),
+            save_dir_is_default: self.config.save_dir.is_none(),
+            copy_on_save: self.config.copy_on_save,
+            version: env!("CARGO_PKG_VERSION").into(),
+        }
+    }
+
+    fn settings_event(&mut self, event: &WindowEvent) {
+        let model = self.settings_model();
+        let now = self.now();
+        let Some(window) = self.settings.as_mut() else {
+            return;
+        };
+        for action in window.on_window_event(event, &model, now) {
+            self.apply_setting(action);
+        }
+    }
+
+    fn apply_setting(&mut self, action: SettingsAction) {
+        let before = self.config.clone();
+        let config = &mut self.config;
+        match action {
+            SettingsAction::Close => {
+                self.settings = None;
+                return;
+            }
+            SettingsAction::Minimize => {
+                if let Some(window) = &self.settings {
+                    window.window().set_minimized(true);
+                }
+                return;
+            }
+            SettingsAction::DragWindow => {
+                if let Some(window) = &self.settings
+                    && let Err(e) = window.window().drag_window()
+                {
+                    log::warn!("moving the settings window: {e}");
+                }
+                return;
+            }
+            SettingsAction::SetAutostart(on) => match autostart::set_enabled(on) {
+                Ok(()) => {
+                    log::info!(
+                        "start with Windows turned {}",
+                        if on { "on" } else { "off" }
+                    );
+                    self.autostart = on;
+                }
+                Err(e) => log::error!("{e}"),
+            },
+            SettingsAction::FixSnipping => self.fix_snipping(),
+            SettingsAction::ChooseSaveFolder => self.choose_save_folder(),
+            SettingsAction::OpenSaveFolder => {
+                if let Some(dir) = save_folder(config) {
+                    platform::open_folder(&dir);
+                }
+            }
+            SettingsAction::ResetSaveFolder => config.save_dir = None,
+            SettingsAction::SetStartMode(mode) => config.start_mode = mode,
+            SettingsAction::SetShowHints(on) => config.show_hints = on,
+            SettingsAction::SetColor(color) => {
+                config.draw_color = Some([color.r(), color.g(), color.b()]);
+            }
+            SettingsAction::SetWidth(width) => config.draw_width = Some(width),
+            SettingsAction::SetRememberStyle(on) => config.remember_style = on,
+            SettingsAction::SetCopyOnSave(on) => config.copy_on_save = on,
+        }
+        if self.config != before {
+            self.store_config();
+        }
+        self.redraw_settings();
+    }
+
+    /// Opens the folder picker on a worker thread (it blocks until closed).
+    fn choose_save_folder(&mut self) {
+        if self.picking_folder {
+            return;
+        }
+        let start = save_folder(&self.config);
+        let proxy = self.proxy.clone();
+        let spawned = std::thread::Builder::new()
+            .name("folder-picker".into())
+            .spawn(move || {
+                let picked = platform::pick_folder(start.as_deref());
+                let _ = proxy.send_event(AppEvent::SaveFolderPicked(picked));
+            });
+        match spawned {
+            Ok(_) => self.picking_folder = true,
+            Err(e) => log::error!("opening the folder picker: {e}"),
+        }
+    }
+
+    fn on_save_folder_picked(&mut self, picked: Option<PathBuf>) {
+        self.picking_folder = false;
+        if let Some(dir) = picked {
+            log::info!("screenshots now save to {}", dir.display());
+            self.config.save_dir = Some(dir);
+            self.store_config();
+        }
+        self.redraw_settings();
     }
 
     fn store_config(&self) {
@@ -507,6 +684,7 @@ impl ApplicationHandler<AppEvent> for App {
         self.started = true;
         let conflict =
             snipping::snipping_enabled(platform::read_snipping_value(), platform::windows_build());
+        self.snipping_conflict = conflict;
         match tray::create_tray(conflict) {
             Ok(tray) => self.tray = Some(tray),
             Err(e) => log::error!("{e}"),
@@ -526,10 +704,13 @@ impl ApplicationHandler<AppEvent> for App {
             AppEvent::Tray(e) if tray::is_left_click(&e) => self.on_printscreen(event_loop),
             AppEvent::Tray(_) => {}
             AppEvent::SnippingAnswer(answer) => self.on_snipping_answer(answer),
+            AppEvent::SaveFolderPicked(picked) => self.on_save_folder_picked(picked),
             AppEvent::Menu(e) => {
                 let Some(tray) = &self.tray else { return };
                 if e.id == tray.take_id {
                     self.on_printscreen(event_loop);
+                } else if e.id == tray.settings_id {
+                    self.open_settings(event_loop);
                 } else if e.id == tray.fix_id {
                     self.ask_about_snipping();
                 } else if e.id == tray.quit_id {
@@ -540,6 +721,10 @@ impl ApplicationHandler<AppEvent> for App {
     }
 
     fn window_event(&mut self, _: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if self.settings.as_ref().is_some_and(|w| w.id() == id) {
+            self.settings_event(&event);
+            return;
+        }
         let Some(index) = self.overlays.iter().position(|o| o.id() == id) else {
             return;
         };

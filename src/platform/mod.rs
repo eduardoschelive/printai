@@ -1,5 +1,6 @@
 //! Everything that changes per operating system lives here.
 
+pub mod autostart;
 pub mod capture;
 pub mod clipboard;
 pub mod hotkey;
@@ -12,6 +13,6 @@ mod windows;
 #[cfg(target_os = "windows")]
 pub use windows::{
     acquire_single_instance, ask_yes_no, cursor_position, disable_snipping_printscreen,
-    focus_overlay, read_snipping_value, start_printscreen_hook, tweak_overlay, ui_font,
-    windows_build,
+    focus_overlay, open_folder, pick_folder, read_snipping_value, start_printscreen_hook,
+    tweak_overlay, tweak_settings_window, ui_font, windows_build,
 };
