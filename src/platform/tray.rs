@@ -41,7 +41,7 @@ pub fn create_tray(show_fix: bool) -> Result<Tray, String> {
     let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu.clone()))
         .with_menu_on_left_click(false)
-        .with_tooltip("screenxoter")
+        .with_tooltip("printaí")
         .with_icon(icon)
         .build()
         .map_err(|e| format!("creating tray icon: {e}"))?;

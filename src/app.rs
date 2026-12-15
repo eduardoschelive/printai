@@ -4,12 +4,12 @@
 use crate::config::{self, Config};
 use crate::platform::{self, capture, clipboard, save, snipping, tray};
 use image::RgbaImage;
-use screenxoter_editor::annotation::Style;
-use screenxoter_editor::compose::crop_desktop;
-use screenxoter_editor::desktop::{DeskRect, Desktop};
-use screenxoter_editor::overlay_ui::{Action, CaptureMode, OverlayOutcome};
-use screenxoter_editor::overlay_window::{OverlayWindow, overlay_window_size};
-use screenxoter_editor::session::Session;
+use printai_editor::annotation::Style;
+use printai_editor::compose::crop_desktop;
+use printai_editor::desktop::{DeskRect, Desktop};
+use printai_editor::overlay_ui::{Action, CaptureMode, OverlayOutcome};
+use printai_editor::overlay_window::{OverlayWindow, overlay_window_size};
+use printai_editor::session::Session;
 use std::path::PathBuf;
 use std::time::Instant;
 use tray_icon::TrayIconEvent;
@@ -37,8 +37,8 @@ pub enum SnippingAnswer {
 /// Shown for a moment after Save, before the overlay closes.
 const SAVED_TOAST: &str = "Saved to Pictures\\Screenshots";
 
-const SNIPPING_TITLE: &str = "screenxoter";
-const SNIPPING_QUESTION: &str = "Windows is set to open Snipping Tool when you press Print Screen, so both open at the same time.\n\nTurn that off so Print Screen opens only screenxoter?\n\nYou can turn it back on any time in Settings > Accessibility > Keyboard.";
+const SNIPPING_TITLE: &str = "printaí";
+const SNIPPING_QUESTION: &str = "Windows is set to open Snipping Tool when you press Print Screen, so both open at the same time.\n\nTurn that off so Print Screen opens only printaí?\n\nYou can turn it back on any time in Settings > Accessibility > Keyboard.";
 
 /// A monitor as `(x, y, width, height)` in physical pixels.
 type MonitorKey = (i32, i32, u32, u32);

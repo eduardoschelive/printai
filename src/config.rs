@@ -1,6 +1,6 @@
 //! Plain-text settings: `key = value` lines in `config.txt`.
 
-use screenxoter_editor::overlay_ui::CaptureMode;
+use printai_editor::overlay_ui::CaptureMode;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -100,9 +100,27 @@ pub fn store(path: &Path, config: &Config) -> std::io::Result<()> {
     std::fs::write(path, render(config))
 }
 
-/// `%APPDATA%\screenxoter` on Windows; also holds the log file.
+/// `%APPDATA%\printai` on Windows; also holds the log file.
 pub fn default_dir() -> Option<PathBuf> {
+    dirs::config_dir().map(|d| d.join("printai"))
+}
+
+/// Where settings lived when the app was called screenxoter.
+pub fn old_dir() -> Option<PathBuf> {
     dirs::config_dir().map(|d| d.join("screenxoter"))
+}
+
+/// Brings `config.txt` over from the old folder, once: only if the new
+/// folder has none yet.
+pub fn migrate_settings(old: &Path, new: &Path) {
+    let (from, to) = (old.join("config.txt"), new.join("config.txt"));
+    if to.exists() || !from.exists() {
+        return;
+    }
+    if let Err(e) = std::fs::create_dir_all(new).and_then(|()| std::fs::copy(&from, &to).map(drop))
+    {
+        log::warn!("bringing settings over from {}: {e}", old.display());
+    }
 }
 
 #[cfg(test)]
@@ -171,6 +189,26 @@ mod tests {
         };
         store(&path, &config).unwrap();
         assert_eq!(load(&path), config);
+    }
+
+    #[test]
+    fn settings_from_the_old_name_are_brought_over_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (old, new) = (tmp.path().join("screenxoter"), tmp.path().join("printai"));
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("config.txt"), "capture_mode = screen\n").unwrap();
+        migrate_settings(&old, &new);
+        assert_eq!(
+            load(&new.join("config.txt")).capture_mode,
+            CaptureMode::Screen
+        );
+        // Later changes in the new folder are never overwritten.
+        std::fs::write(new.join("config.txt"), "capture_mode = area\n").unwrap();
+        migrate_settings(&old, &new);
+        assert_eq!(
+            load(&new.join("config.txt")).capture_mode,
+            CaptureMode::Area
+        );
     }
 
     #[test]

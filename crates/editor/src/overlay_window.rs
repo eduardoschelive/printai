@@ -85,7 +85,7 @@ impl OverlayWindow {
         let monitor_position = monitor.position();
         let monitor_size = monitor.size();
         let attributes = Window::default_attributes()
-            .with_title("screenxoter")
+            .with_title("printaí")
             .with_decorations(false)
             .with_resizable(false)
             .with_window_level(WindowLevel::AlwaysOnTop)

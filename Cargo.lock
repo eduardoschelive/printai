@@ -2647,6 +2647,42 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4a6394b9e965e73d0a289ee54f589087e2c676aedf60885baf52c76b771e4958"
 
 [[package]]
+name = "printai"
+version = "0.1.0"
+dependencies = [
+ "arboard",
+ "chrono",
+ "dirs",
+ "image",
+ "log",
+ "printai_editor",
+ "rfd",
+ "simplelog",
+ "tempfile",
+ "tray-icon",
+ "windows 0.101.0",
+ "winit",
+ "xcap",
+]
+
+[[package]]
+name = "printai_editor"
+version = "0.1.0"
+dependencies = [
+ "ab_glyph",
+ "egui",
+ "egui_glow",
+ "glow",
+ "glutin",
+ "glutin-winit",
+ "image",
+ "log",
+ "raw-window-handle",
+ "tiny-skia 0.12.0",
+ "winit",
+]
+
+[[package]]
 name = "proc-macro-crate"
 version = "3.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2904,42 +2940,6 @@ name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
-
-[[package]]
-name = "screenxoter"
-version = "0.1.0"
-dependencies = [
- "arboard",
- "chrono",
- "dirs",
- "image",
- "log",
- "rfd",
- "screenxoter_editor",
- "simplelog",
- "tempfile",
- "tray-icon",
- "windows 0.101.0",
- "winit",
- "xcap",
-]
-
-[[package]]
-name = "screenxoter_editor"
-version = "0.1.0"
-dependencies = [
- "ab_glyph",
- "egui",
- "egui_glow",
- "glow",
- "glutin",
- "glutin-winit",
- "image",
- "log",
- "raw-window-handle",
- "tiny-skia 0.12.0",
- "winit",
-]
 
 [[package]]
 name = "sctk-adwaita"

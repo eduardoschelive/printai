@@ -1,4 +1,4 @@
-# screenxoter
+# printaí
 
 A screenshot tool for Windows that lives in the system tray.
 
@@ -37,12 +37,12 @@ Developed in WSL2 and cross-compiled to Windows with the GNU toolchain (`mingw-w
 cargo build --release --target x86_64-pc-windows-gnu
 ```
 
-The executable is `target/x86_64-pc-windows-gnu/release/screenxoter.exe`.
+The executable is `target/x86_64-pc-windows-gnu/release/printai.exe`.
 
 Tests:
 
 ```sh
-cargo test -p screenxoter_editor                       # portable editor, runs on Linux
+cargo test -p printai_editor                       # portable editor, runs on Linux
 cargo test --workspace --target x86_64-pc-windows-gnu  # everything, runs on Windows via WSL interop
 ```
 
@@ -50,15 +50,15 @@ cargo test --workspace --target x86_64-pc-windows-gnu  # everything, runs on Win
 
 | What | Where |
 |---|---|
-| Settings | `%APPDATA%\screenxoter\config.txt` |
-| Log | `%APPDATA%\screenxoter\screenxoter.log` |
-| Saved screenshots | `Pictures\Screenshots\screenxoter-YYYY-MM-DD_HH-MM-SS.png` |
+| Settings | `%APPDATA%\printai\config.txt` (brought over from `%APPDATA%\screenxoter` the first time, from when the app was called screenxoter) |
+| Log | `%APPDATA%\printai\printai.log` |
+| Saved screenshots | `Pictures\Screenshots\printai-YYYY-MM-DD_HH-MM-SS.png` |
 
 ## Troubleshooting
 
-**Snipping Tool opens together with screenxoter.** Windows 11 opens Snipping Tool on PrintScreen by default, and a keyboard hook can't stop it. When screenxoter detects this it offers to turn that option off for you (you can also use *Fix PrintScreen conflict…* in the tray menu). To do it by hand, turn off *Use the Print screen key to open screen capture* in Settings > Accessibility > Keyboard.
+**Snipping Tool opens together with printaí.** Windows 11 opens Snipping Tool on PrintScreen by default, and a keyboard hook can't stop it. When printaí detects this it offers to turn that option off for you (you can also use *Fix PrintScreen conflict…* in the tray menu). To do it by hand, turn off *Use the Print screen key to open screen capture* in Settings > Accessibility > Keyboard.
 
-**Nothing happens on PrintScreen.** Check the log file above. Only one screenxoter runs at a time; a second one exits immediately.
+**Nothing happens on PrintScreen.** Check the log file above. Only one printaí runs at a time; a second one exits immediately.
 
 ## Credits
 

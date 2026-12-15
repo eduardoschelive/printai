@@ -10,7 +10,7 @@ const MAX_LOG_BYTES: u64 = 1024 * 1024;
 /// an oversized log over (`may_truncate`); a second instance that is about
 /// to exit only appends, so it never wipes the running one's log.
 pub fn init(dir: &Path, may_truncate: bool) {
-    let path = dir.join("screenxoter.log");
+    let path = dir.join("printai.log");
     if std::fs::create_dir_all(dir).is_err() {
         return;
     }

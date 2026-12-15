@@ -154,10 +154,10 @@ impl Drop for InstanceGuard {
     }
 }
 
-/// Returns `None` when another screenxoter is already running.
+/// Returns `None` when another printaí is already running.
 pub fn acquire_single_instance() -> std::io::Result<Option<InstanceGuard>> {
     // SAFETY: creating a named mutex with a static, NUL-terminated name.
-    let handle = unsafe { CreateMutexW(None, false, w!("Local\\screenxoter-single-instance")) }
+    let handle = unsafe { CreateMutexW(None, false, w!("Local\\printai-single-instance")) }
         .map_err(std::io::Error::other)?;
     // SAFETY: reads the calling thread's last error, set by CreateMutexW above.
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {

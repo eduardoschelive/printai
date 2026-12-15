@@ -11,9 +11,9 @@ const MAX_SUFFIX: u32 = 100;
 pub fn screenshot_file_name(now: NaiveDateTime, n: u32) -> String {
     let stamp = now.format("%Y-%m-%d_%H-%M-%S");
     if n == 0 {
-        format!("screenxoter-{stamp}.png")
+        format!("printai-{stamp}.png")
     } else {
-        format!("screenxoter-{stamp}-{n}.png")
+        format!("printai-{stamp}-{n}.png")
     }
 }
 
@@ -87,7 +87,7 @@ mod tests {
     fn name_format() {
         assert_eq!(
             screenshot_file_name(dt(2026, 12, 11, 14, 3, 9), 0),
-            "screenxoter-2026-12-11_14-03-09.png"
+            "printai-2026-12-11_14-03-09.png"
         );
     }
 
@@ -95,7 +95,7 @@ mod tests {
     fn name_with_suffix() {
         assert_eq!(
             screenshot_file_name(dt(2026, 12, 11, 14, 3, 9), 2),
-            "screenxoter-2026-12-11_14-03-09-2.png"
+            "printai-2026-12-11_14-03-09-2.png"
         );
     }
 

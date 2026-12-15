@@ -1,5 +1,5 @@
 //! The Windows option that makes PrintScreen open Snipping Tool. It can't be
-//! blocked by our keyboard hook, so it conflicts with screenxoter.
+//! blocked by our keyboard hook, so it conflicts with printaí.
 
 /// First Windows 11 build; there a missing value means the option is on.
 const WINDOWS_11_BUILD: u32 = 22000;

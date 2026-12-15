@@ -26,6 +26,9 @@ fn forward<E>(
 fn main() {
     logging::install_panic_hook();
     let dir = config::default_dir();
+    if let (Some(old), Some(new)) = (config::old_dir(), &dir) {
+        config::migrate_settings(&old, new);
+    }
 
     // Check for a running instance before opening the log, so a second
     // launch never starts the running instance's log over.
@@ -75,7 +78,7 @@ fn main() {
         }
     };
 
-    log::info!("screenxoter started");
+    log::info!("printai started");
     let mut app = App::new(event_loop.create_proxy(), config, config_path);
     if let Err(e) = event_loop.run_app(&mut app) {
         log::error!("event loop: {e}");
