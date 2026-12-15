@@ -360,6 +360,7 @@ struct Input {
     redo: bool,
     action: Option<Action>,
     right_click: bool,
+    double_click: bool,
     shift: bool,
     pressed: bool,
     released: bool,
@@ -409,6 +410,7 @@ fn read_input(ctx: &egui::Context) -> Input {
                 && ((i.modifiers.shift && i.key_pressed(Key::Z)) || i.key_pressed(Key::Y)),
             action,
             right_click: i.pointer.button_pressed(PointerButton::Secondary),
+            double_click: i.pointer.button_double_clicked(PointerButton::Primary),
             shift: i.modifiers.shift,
             pressed: i.pointer.button_pressed(PointerButton::Primary),
             released: i.pointer.button_released(PointerButton::Primary),
@@ -594,6 +596,14 @@ fn handle_input(
                 desk.release(map.to_global(p));
             }
             state.dragging_here = false;
+            // egui reports a double click on the second release: handle it
+            // once that click's drag (if any) has ended.
+            if input.double_click
+                && let Some(p) = input.pos
+                && !state.text_rect.is_some_and(|r| r.contains(p))
+            {
+                desk.double_click(map.to_global(p));
+            }
         }
     }
     None
@@ -2012,6 +2022,23 @@ mod tests {
             Drawn::Arrow(pos2(40., 150.), pos2(80., 150.))
         );
         assert_eq!(h.desk.confirm(), Some(SELECTED));
+    }
+
+    #[test]
+    fn double_clicking_text_with_the_move_tool_edits_it() {
+        let mut h = Harness::new();
+        select(&mut h);
+        h.frame(vec![key(Key::T)]);
+        h.frame(click(20., 70.));
+        h.frame(vec![Event::Text("Oi".into())]);
+        h.frame(vec![key(Key::Escape)]);
+        h.frame(vec![key(Key::V)]);
+        assert!(!h.desk.is_editing_text());
+        // Let earlier clicks age out, or egui counts this as a triple click.
+        h.time += 1.0;
+        h.frame(click(24., 76.));
+        h.frame(click(24., 76.));
+        assert!(h.desk.is_editing_text());
     }
 
     #[test]

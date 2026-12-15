@@ -175,6 +175,9 @@ pub struct Annotations {
     undo_stack: Vec<Vec<Annotation>>,
     redo_stack: Vec<Vec<Annotation>>,
     drawing: Option<Annotation>,
+    /// `drawing` is finished text reopened for editing (its undo step was
+    /// already taken).
+    reopened: bool,
 }
 
 impl Annotations {
@@ -202,6 +205,22 @@ impl Annotations {
             size: text_size(style.width),
         };
         self.drawing = Some(Annotation { shape, style });
+    }
+
+    /// Opens finished text `index` for editing again (undo brings back the
+    /// version before the edit). False if it isn't text.
+    pub fn reopen_text(&mut self, index: usize) -> bool {
+        if !matches!(
+            self.done.get(index).map(|a| &a.shape),
+            Some(Shape::Text { .. })
+        ) {
+            return false;
+        }
+        self.finish();
+        self.checkpoint();
+        self.drawing = Some(self.done.remove(index));
+        self.reopened = true;
+        true
     }
 
     /// The text being typed, if any.
@@ -252,10 +271,13 @@ impl Annotations {
 
     /// Keeps the shape being drawn, unless it was just a click.
     pub fn finish(&mut self) {
+        let reopened = std::mem::take(&mut self.reopened);
         if let Some(drawing) = self.drawing.take()
             && drawing.is_meaningful()
         {
-            self.checkpoint();
+            if !reopened {
+                self.checkpoint();
+            }
             self.done.push(drawing);
         }
     }
@@ -312,6 +334,14 @@ impl Annotations {
     pub fn begin_move(&mut self, index: usize) {
         if index < self.done.len() {
             self.checkpoint();
+        }
+    }
+
+    /// Ends a move started with `begin_move`; one that went nowhere leaves
+    /// no undo step behind.
+    pub fn end_move(&mut self, moved: bool) {
+        if !moved && let Some(before) = self.undo_stack.pop() {
+            debug_assert_eq!(before, self.done);
         }
     }
 
@@ -699,6 +729,33 @@ mod tests {
         a.editing_text_mut().unwrap().push_str("   ");
         a.finish();
         assert_eq!(a.iter().count(), 1);
+    }
+
+    #[test]
+    fn placed_text_can_be_reopened_for_editing() {
+        let mut a = Annotations::default();
+        a.begin_text(pos2(10., 10.), style());
+        a.editing_text_mut().unwrap().push_str("Oi");
+        a.finish();
+        draw(&mut a, Tool::Arrow, &[(0., 100.), (50., 100.)]);
+        assert!(!a.reopen_text(1), "an arrow is not text");
+        assert!(a.reopen_text(0));
+        assert!(a.is_editing_text());
+        a.editing_text_mut().unwrap().push('!');
+        a.finish();
+        let texts: Vec<_> = a
+            .iter()
+            .filter_map(|x| match &x.shape {
+                Shape::Text { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, vec!["Oi!".to_string()]);
+        assert!(a.undo());
+        let Shape::Text { text, .. } = &a.iter().next().unwrap().shape else {
+            panic!()
+        };
+        assert_eq!(text, "Oi");
     }
 
     #[test]

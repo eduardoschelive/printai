@@ -67,9 +67,9 @@ pub struct Desktop {
     annotations: Annotations,
     /// Shift is held: squares, circles, 45° lines.
     constrain: bool,
-    /// A drawing being dragged with the move tool: its index and where the
-    /// pointer was last.
-    moving_shape: Option<(usize, Pos2)>,
+    /// A drawing being dragged with the move tool: its index, where the
+    /// pointer was last, and where the drag started.
+    moving_shape: Option<(usize, Pos2, Pos2)>,
     /// The monitor showing the mode bar and hint: where PrintScreen was
     /// pressed (the cursor's monitor), else the first one.
     controls: usize,
@@ -257,7 +257,7 @@ impl Desktop {
 
     /// The drawing the move tool would grab (or is dragging).
     pub fn shape_under_pointer(&self) -> Option<usize> {
-        if let Some((index, _)) = self.moving_shape {
+        if let Some((index, _, _)) = self.moving_shape {
             return Some(index);
         }
         if self.tool != Tool::Move || self.is_dragging() {
@@ -313,9 +313,9 @@ impl Desktop {
         if let Some((start, _)) = self.drag {
             self.drag = Some((start, self.clamp_point(p)));
         }
-        if let Some((index, last)) = self.moving_shape {
+        if let Some((index, last, start)) = self.moving_shape {
             self.annotations.move_by(index, p - last);
-            self.moving_shape = Some((index, p));
+            self.moving_shape = Some((index, p, start));
         }
         if let (Some(grab), Some(sel)) = (self.moving, self.selected) {
             let moved = self.clamp_rect(Rect::from_min_size(p - grab, sel.size()));
@@ -330,13 +330,40 @@ impl Desktop {
     }
 
     /// Primary button down at `p` (not on a toolbar or mode button).
+    /// A double click at `p`: with the move tool, on text, edits it.
+    pub fn double_click(&mut self, p: Pos2) {
+        if self.tool == Tool::Move
+            && let Some(index) = self.annotations.hit(p)
+            && self.annotations.reopen_text(index)
+        {
+            self.moving_shape = None;
+            self.changed();
+        }
+    }
+
     pub fn press(&mut self, p: Pos2) {
+        // A press outside the text box (the overlay keeps presses inside it)
+        // finishes the text being typed.
+        if self.annotations.is_editing_text() {
+            self.commit_text();
+            if self.tool == Tool::Text {
+                return;
+            }
+        }
+        if self.tool == Tool::Text
+            && self.selected.is_some()
+            && let Some(index) = self.annotations.hit(p)
+            && self.annotations.reopen_text(index)
+        {
+            self.changed();
+            return;
+        }
         if self.tool == Tool::Move
             && self.selected.is_some()
             && let Some(index) = self.annotations.hit(p)
         {
             self.annotations.begin_move(index);
-            self.moving_shape = Some((index, p));
+            self.moving_shape = Some((index, p, p));
             self.changed();
             return;
         }
@@ -368,8 +395,9 @@ impl Desktop {
 
     /// Primary button up at `p`.
     pub fn release(&mut self, p: Pos2) {
-        if let Some((index, last)) = self.moving_shape.take() {
+        if let Some((index, last, start)) = self.moving_shape.take() {
             self.annotations.move_by(index, p - last);
+            self.annotations.end_move(p != start);
             self.changed();
             return;
         }
@@ -402,7 +430,9 @@ impl Desktop {
             Some(p) => self.release(p),
             None => {
                 self.moving = None;
-                self.moving_shape = None;
+                if let Some((_, last, start)) = self.moving_shape.take() {
+                    self.annotations.end_move(last != start);
+                }
                 self.annotations.finish();
                 self.changed();
             }
@@ -933,6 +963,60 @@ mod tests {
         assert_eq!(text, "Oi");
     }
 
+    fn place_text(d: &mut Desktop, at: (f32, f32), text: &str) {
+        d.set_tool(Tool::Text);
+        d.press(pos2(at.0, at.1));
+        d.release(pos2(at.0, at.1));
+        d.editing_text_mut().unwrap().push_str(text);
+        d.commit_text();
+    }
+
+    fn texts(d: &Desktop) -> Vec<String> {
+        d.annotations()
+            .iter()
+            .filter_map(|a| match &a.shape {
+                Shape::Text { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn clicking_placed_text_with_the_text_tool_edits_it() {
+        let mut d = desk(CaptureMode::Area);
+        selected_area(&mut d);
+        place_text(&mut d, (200., 150.), "Oi");
+        d.press(pos2(210., 160.));
+        assert!(d.is_editing_text());
+        d.editing_text_mut().unwrap().push_str(" tudo bem");
+        d.commit_text();
+        assert_eq!(texts(&d), vec!["Oi tudo bem".to_string()]);
+    }
+
+    #[test]
+    fn double_clicking_text_with_the_move_tool_edits_it() {
+        let mut d = desk(CaptureMode::Area);
+        selected_area(&mut d);
+        place_text(&mut d, (200., 150.), "Oi");
+        d.set_tool(Tool::Move);
+        d.double_click(pos2(210., 160.));
+        assert!(d.is_editing_text());
+    }
+
+    #[test]
+    fn a_click_elsewhere_finishes_the_text() {
+        let mut d = desk(CaptureMode::Area);
+        selected_area(&mut d);
+        d.set_tool(Tool::Text);
+        d.press(pos2(200., 150.));
+        d.editing_text_mut().unwrap().push_str("Oi");
+        // Still typing: this click only finishes the text, it doesn't start
+        // another one.
+        d.press(pos2(400., 300.));
+        assert!(!d.is_editing_text());
+        assert_eq!(texts(&d), vec!["Oi".to_string()]);
+    }
+
     #[test]
     fn switching_tools_keeps_the_text_being_typed() {
         let mut d = desk(CaptureMode::Area);
@@ -980,6 +1064,15 @@ mod tests {
         d.undo();
         let shape = &d.annotations().iter().next().unwrap().shape;
         assert_eq!(*shape, Shape::Arrow(pos2(150., 150.), pos2(300., 150.)));
+    }
+
+    #[test]
+    fn grabbing_a_shape_without_moving_it_adds_no_undo_step() {
+        let mut d = desk(CaptureMode::Area);
+        arrow_then_move_tool(&mut d);
+        drag(&mut d, (200., 152.), (200., 152.));
+        d.undo();
+        assert!(d.annotations().is_empty(), "undo removed the arrow itself");
     }
 
     #[test]
