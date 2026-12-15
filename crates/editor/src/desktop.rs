@@ -4,9 +4,7 @@
 //! the part that falls on its monitor.
 
 use crate::anim::Tween;
-use crate::annotation::{
-    Annotations, Shape, Style, Tool, bend_through, label_size, label_text_color, snap_45,
-};
+use crate::annotation::{Annotations, Shape, Style, Tool, bend_through, label_size, snap_45};
 pub use crate::overlay_ui::CaptureMode;
 use egui::{Pos2, Rect, Vec2, pos2};
 
@@ -292,12 +290,12 @@ impl Desktop {
     /// its color. An arrow's label is centered on the arrow.
     pub fn editing_text(&self) -> Option<(Pos2, f32, egui::Color32)> {
         if let Some((index, _)) = &self.editing_label {
-            let arrow = self.annotations.get(*index)?;
-            let size = label_size(arrow.style.width);
-            let text = crate::render::text_bounds(Pos2::ZERO, &arrow.label, size);
+            let shape = self.annotations.get(*index)?;
+            let size = label_size(shape.style.width);
+            let text = crate::render::text_bounds(Pos2::ZERO, &shape.label, size);
             let width = text.width().max(size * 0.6);
-            let top_left = arrow.mid()? - egui::vec2(width, text.height()) / 2.0;
-            return Some((top_left, size, label_text_color(arrow.style.color)));
+            let top_left = shape.label_anchor()? - egui::vec2(width, text.height()) / 2.0;
+            return Some((top_left, size, shape.style.color));
         }
         self.annotations.iter().last().and_then(|a| match &a.shape {
             Shape::Text { pos, size, .. } if self.annotations.is_editing_text() => {
@@ -1336,6 +1334,25 @@ mod tests {
         d.commit_text();
         assert!(!d.is_editing_text());
         assert_eq!(arrow(&d).label, "aqui");
+    }
+
+    #[test]
+    fn double_clicking_a_rectangle_types_text_in_its_middle() {
+        let mut d = desk(CaptureMode::Area);
+        selected_area(&mut d);
+        d.set_tool(Tool::Rect);
+        drag(&mut d, (150., 150.), (350., 250.));
+        d.set_tool(Tool::Move);
+        d.double_click(pos2(150., 200.));
+        assert_eq!(d.editing_label(), Some(0));
+        d.editing_text_mut().unwrap().push_str("Oi");
+        let (top_left, size, color) = d.editing_text().unwrap();
+        assert_eq!(color, d.style().color);
+        let center = top_left + crate::render::text_bounds(top_left, "Oi", size).size() / 2.0;
+        assert!(
+            center.distance(pos2(250., 200.)) < 1e-3,
+            "centered: {center:?}"
+        );
     }
 
     #[test]

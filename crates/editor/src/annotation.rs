@@ -211,6 +211,7 @@ impl Annotation {
                     r.left_bottom(),
                 ];
                 (0..4).any(|i| segment_distance(p, corners[i], corners[(i + 1) % 4]) <= reach)
+                    || self.label_hit(p)
             }
             Shape::Ellipse(a, b) => {
                 let r = egui::Rect::from_two_pos(*a, *b);
@@ -220,7 +221,7 @@ impl Annotation {
                 }
                 let d = p - r.center();
                 let norm = ((d.x / rx).powi(2) + (d.y / ry).powi(2)).sqrt();
-                (norm - 1.0).abs() * rx.min(ry) <= reach
+                (norm - 1.0).abs() * rx.min(ry) <= reach || self.label_hit(p)
             }
             Shape::Line(..) | Shape::Arrow(..) => {
                 self.path()
@@ -254,15 +255,37 @@ impl Annotation {
         }
     }
 
-    /// The pill behind an arrow's label, when it has one.
+    /// Where a label goes: the middle of a rectangle, ellipse, line or
+    /// arrow (on the curve when bent). Pen strokes and text have none.
+    pub fn label_anchor(&self) -> Option<Pos2> {
+        match self.shape {
+            Shape::Rect(a, b) | Shape::Ellipse(a, b) => Some(a.lerp(b, 0.5)),
+            Shape::Line(..) | Shape::Arrow(..) => self.mid(),
+            Shape::Pen(_) | Shape::Text { .. } => None,
+        }
+    }
+
+    /// The box a label takes, centered on its anchor, with a little room
+    /// around the text; lines and arrows break around it.
     pub fn label_box(&self) -> Option<egui::Rect> {
         if self.label.is_empty() {
             return None;
         }
         let size = label_size(self.style.width);
         let text = crate::render::text_bounds(Pos2::ZERO, &self.label, size);
-        let pill = text.size() + Vec2::new(size * 0.8, size * 0.35);
-        Some(egui::Rect::from_center_size(self.mid()?, pill))
+        let room = text.size() + Vec2::new(size * 0.5, size * 0.2);
+        Some(egui::Rect::from_center_size(self.label_anchor()?, room))
+    }
+
+    /// What to stroke: a line's or arrow's shaft, broken around its label
+    /// (one piece when there is none). The break leaves room for the
+    /// stroke's round caps, so they stop at the label's box.
+    pub fn stroke_pieces(&self) -> Vec<Vec<Pos2>> {
+        let shaft = self.shaft();
+        match self.label_box() {
+            Some(hole) => cut_out(&shaft, hole.expand(self.style.width / 2.0)),
+            None => vec![shaft],
+        }
     }
 
     fn label_hit(&self, p: Pos2) -> bool {
@@ -481,11 +504,12 @@ impl Annotations {
         self.done.get(index)
     }
 
-    /// The label of arrow `index`, for typing into.
+    /// The label of shape `index` (a rectangle, ellipse, line or arrow),
+    /// for typing into.
     pub fn label_mut(&mut self, index: usize) -> Option<&mut String> {
         self.done
             .get_mut(index)
-            .filter(|a| matches!(a.shape, Shape::Arrow(..)))
+            .filter(|a| a.label_anchor().is_some())
             .map(|a| &mut a.label)
     }
 
@@ -552,15 +576,62 @@ pub fn label_size(width: f32) -> f32 {
     text_size(width) * 0.7
 }
 
-/// White text on dark pills, near-black on light ones (yellow, white).
-pub fn label_text_color(fill: Color32) -> Color32 {
-    let [r, g, b, _] = fill.to_array();
-    let luma = 0.299 * f32::from(r) + 0.587 * f32::from(g) + 0.114 * f32::from(b);
-    if luma > 160.0 {
-        Color32::from_rgb(17, 17, 17)
-    } else {
-        Color32::WHITE
+/// `path` without the parts inside `hole`, as the pieces that remain.
+pub fn cut_out(path: &[Pos2], hole: egui::Rect) -> Vec<Vec<Pos2>> {
+    let mut pieces = Vec::new();
+    let mut current: Vec<Pos2> = Vec::new();
+    for w in path.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        if current.is_empty() {
+            current.push(a);
+        }
+        match inside_span(a, b, hole) {
+            None => current.push(b),
+            Some((t0, t1)) => {
+                if t0 > 0.0 {
+                    current.push(a.lerp(b, t0));
+                }
+                if current.len() >= 2 {
+                    pieces.push(std::mem::take(&mut current));
+                }
+                current.clear();
+                if t1 < 1.0 {
+                    current = vec![a.lerp(b, t1), b];
+                }
+            }
+        }
     }
+    if current.len() >= 2 {
+        pieces.push(current);
+    }
+    pieces
+}
+
+/// The part of segment `a`-`b` inside `r`, as parameters `t0 < t1` along it
+/// (Liang–Barsky); `None` when it misses `r`.
+fn inside_span(a: Pos2, b: Pos2, r: egui::Rect) -> Option<(f32, f32)> {
+    let d = b - a;
+    let (mut t0, mut t1) = (0.0_f32, 1.0_f32);
+    for (p, q) in [
+        (-d.x, a.x - r.min.x),
+        (d.x, r.max.x - a.x),
+        (-d.y, a.y - r.min.y),
+        (d.y, r.max.y - a.y),
+    ] {
+        if p == 0.0 {
+            if q < 0.0 {
+                return None;
+            }
+        } else {
+            let t = q / p;
+            if p < 0.0 {
+                t0 = t0.max(t);
+            } else {
+                t1 = t1.min(t);
+            }
+        }
+    }
+    (t0 < t1).then_some((t0, t1))
 }
 
 /// The far corner of a square from `a` towards `p`.
@@ -1081,11 +1152,64 @@ mod tests {
         assert_eq!(a.iter().next().unwrap().bend, Some(pos2(60., 90.)));
     }
 
+    fn labeled(shape: Shape, label: &str) -> Annotation {
+        let mut a = Annotation::new(shape, style());
+        a.label = label.into();
+        a
+    }
+
     #[test]
-    fn labels_use_a_contrasting_text_color() {
-        assert_eq!(label_text_color(PALETTE[0]), Color32::WHITE);
-        assert_ne!(label_text_color(PALETTE[3]), Color32::WHITE); // yellow
-        assert_ne!(label_text_color(PALETTE[6]), Color32::WHITE); // white
+    fn labels_sit_in_the_middle_of_any_outline_shape() {
+        let rect = labeled(Shape::Rect(pos2(0., 0.), pos2(200., 100.)), "Oi");
+        assert_eq!(rect.label_box().unwrap().center(), pos2(100., 50.));
+        let ellipse = labeled(Shape::Ellipse(pos2(0., 0.), pos2(200., 100.)), "Oi");
+        assert_eq!(ellipse.label_box().unwrap().center(), pos2(100., 50.));
+        let line = labeled(Shape::Line(pos2(0., 0.), pos2(200., 0.)), "Oi");
+        assert_eq!(line.label_box().unwrap().center(), pos2(100., 0.));
+        assert!(
+            labeled(Shape::Pen(vec![pos2(0., 0.), pos2(9., 9.)]), "Oi")
+                .label_box()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn cutting_a_hole_splits_a_path_around_it() {
+        let hole = egui::Rect::from_min_max(pos2(40., -10.), pos2(60., 10.));
+        let pieces = cut_out(&[pos2(0., 0.), pos2(100., 0.)], hole);
+        let close = |got: &[Pos2], want: &[Pos2]| {
+            got.len() == want.len() && got.iter().zip(want).all(|(g, w)| g.distance(*w) < 1e-3)
+        };
+        assert_eq!(pieces.len(), 2);
+        assert!(
+            close(&pieces[0], &[pos2(0., 0.), pos2(40., 0.)]),
+            "{pieces:?}"
+        );
+        assert!(
+            close(&pieces[1], &[pos2(60., 0.), pos2(100., 0.)]),
+            "{pieces:?}"
+        );
+        let away = cut_out(&[pos2(0., 50.), pos2(100., 50.)], hole);
+        assert_eq!(away, vec![vec![pos2(0., 50.), pos2(100., 50.)]]);
+    }
+
+    #[test]
+    fn a_labeled_arrow_breaks_around_its_text() {
+        let arrow = labeled(Shape::Arrow(pos2(0., 0.), pos2(400., 0.)), "texto");
+        let pieces = arrow.stroke_pieces();
+        assert_eq!(pieces.len(), 2);
+        let hole = arrow.label_box().unwrap();
+        for piece in &pieces {
+            for w in piece.windows(2) {
+                assert!(!hole.shrink(0.01).contains(w[0].lerp(w[1], 0.5)));
+            }
+        }
+        assert_eq!(
+            labeled(Shape::Arrow(pos2(0., 0.), pos2(400., 0.)), "")
+                .stroke_pieces()
+                .len(),
+            1
+        );
     }
 
     #[test]

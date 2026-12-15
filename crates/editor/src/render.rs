@@ -1,7 +1,7 @@
 //! Burning annotations into the exported image, on the CPU with tiny-skia,
 //! so the copy matches what the overlay showed.
 
-use crate::annotation::{Annotation, Shape, label_size, label_text_color, smooth_points};
+use crate::annotation::{Annotation, Shape, label_size, smooth_points};
 use crate::fonts::TEXT_FONT;
 use ab_glyph::{Font, FontRef, ScaleFont, point};
 use egui::Pos2;
@@ -81,11 +81,14 @@ fn draw(pixmap: &mut PixmapMut, annotation: &Annotation, (ox, oy): (f32, f32)) {
             }
         }
         Shape::Line(..) | Shape::Arrow(..) => {
-            let mut points = annotation.shaft().into_iter().map(local);
-            if let Some((x, y)) = points.next() {
-                path.move_to(x, y);
-                for (x, y) in points {
-                    path.line_to(x, y);
+            // Broken around the label, if any: one sub-path per piece.
+            for piece in annotation.stroke_pieces() {
+                let mut points = piece.into_iter().map(local);
+                if let Some((x, y)) = points.next() {
+                    path.move_to(x, y);
+                    for (x, y) in points {
+                        path.line_to(x, y);
+                    }
                 }
             }
             if let Some(head) = annotation.head() {
@@ -125,62 +128,26 @@ fn fill_polygon(pixmap: &mut PixmapMut, points: &[(f32, f32)], paint: &Paint) {
     }
 }
 
-/// An arrow's label: a pill in the arrow's color with the text centered in
-/// a contrasting color.
+/// A shape's label: its text centered in the label box, in the shape's
+/// color (lines and arrows are already broken around the box).
 fn draw_label(
     img: &mut RgbaImage,
     font: &FontRef,
     annotation: &Annotation,
-    pill: egui::Rect,
+    label_box: egui::Rect,
     (ox, oy): (f32, f32),
 ) {
-    let pill = pill.translate(egui::vec2(-ox, -oy));
-    let (w, h) = img.dimensions();
-    if let Some(mut pixmap) = PixmapMut::from_bytes(img.as_mut(), w, h) {
-        let color = annotation.style.color;
-        let mut paint = Paint::default();
-        paint.set_color_rgba8(color.r(), color.g(), color.b(), color.a());
-        paint.anti_alias = true;
-        if let Some(path) = rounded_rect(pill, pill.height() / 2.0) {
-            pixmap.fill_path(
-                &path,
-                &paint,
-                FillRule::Winding,
-                Transform::identity(),
-                None,
-            );
-        }
-    }
     let size = label_size(annotation.style.width);
     let text = text_bounds(Pos2::ZERO, &annotation.label, size);
-    let top_left = pill.center() - text.size() / 2.0;
-    let color = label_text_color(annotation.style.color);
+    let top_left = label_box.center() - egui::vec2(ox, oy) - text.size() / 2.0;
     draw_text(
         img,
         font,
         (top_left.x, top_left.y),
         &annotation.label,
         size,
-        color,
+        annotation.style.color,
     );
-}
-
-/// A rectangle with rounded corners of `radius`, as a path.
-fn rounded_rect(r: egui::Rect, radius: f32) -> Option<tiny_skia::Path> {
-    let k = radius.min(r.width() / 2.0).min(r.height() / 2.0);
-    let (l, t, rt, b) = (r.min.x, r.min.y, r.max.x, r.max.y);
-    let mut p = PathBuilder::new();
-    p.move_to(l + k, t);
-    p.line_to(rt - k, t);
-    p.quad_to(rt, t, rt, t + k);
-    p.line_to(rt, b - k);
-    p.quad_to(rt, b, rt - k, b);
-    p.line_to(l + k, b);
-    p.quad_to(l, b, l, b - k);
-    p.line_to(l, t + k);
-    p.quad_to(l, t, l + k, t);
-    p.close();
-    p.finish()
 }
 
 /// The box text occupies when drawn from `pos` (its first line's top-left)
@@ -389,29 +356,37 @@ mod tests {
     }
 
     #[test]
-    fn arrow_labels_sit_in_a_pill_at_the_middle() {
-        // On black, so white pixels can only be the label's text.
+    fn arrow_labels_cut_the_arrow_and_take_its_color() {
         let mut img = RgbaImage::from_pixel(300, 200, Rgba([0, 0, 0, 255]));
         let mut arrow = red(Shape::Arrow(pos2(10., 100.), pos2(290., 100.)));
         arrow.label = "Hi".into();
-        let pill = arrow.label_box().unwrap();
+        let gap = arrow.label_box().unwrap();
         render_annotations(&mut img, (0, 0), [&arrow]);
-        // Inside the pill, above the shaft's 4 px stroke: the pill's fill.
-        let (x, y) = (
-            (pill.min.x + pill.height() / 2.0) as u32,
-            (pill.min.y + 3.0) as u32,
-        );
-        assert!(y < 98);
+        // The shaft stops at the label's box...
+        assert_eq!(img.get_pixel((gap.min.x - 6.0) as u32, 100).0, RED);
         assert_eq!(
-            img.get_pixel(x, y).0,
-            RED,
-            "pill filled with the arrow color"
+            img.get_pixel((gap.min.x + 1.0) as u32, 100).0,
+            [0, 0, 0, 255]
         );
-        let text = (pill.min.x as u32..pill.max.x as u32)
-            .flat_map(|x| (pill.min.y as u32..pill.max.y as u32).map(move |y| (x, y)))
-            .filter(|&(x, y)| img.get_pixel(x, y).0 == WHITE)
+        // ...and the text, in the arrow's color, sits in the gap.
+        let text = (gap.min.x as u32..gap.max.x as u32)
+            .flat_map(|x| (gap.min.y as u32..gap.max.y as u32).map(move |y| (x, y)))
+            .filter(|&(x, y)| img.get_pixel(x, y).0 == RED)
             .count();
-        assert!(text > 20, "white label text inside the pill, got {text} px");
+        assert!(text > 20, "label text in the arrow color, got {text} px");
+    }
+
+    #[test]
+    fn rectangle_labels_are_centered_inside() {
+        let mut img = RgbaImage::from_pixel(300, 200, Rgba([0, 0, 0, 255]));
+        let mut rect = red(Shape::Rect(pos2(20., 20.), pos2(280., 180.)));
+        rect.label = "Hi".into();
+        render_annotations(&mut img, (0, 0), [&rect]);
+        let middle = (120..180)
+            .flat_map(|x| (80..120).map(move |y| (x, y)))
+            .filter(|&(x, y)| img.get_pixel(x, y).0 == RED)
+            .count();
+        assert!(middle > 20, "label text in the middle, got {middle} px");
     }
 
     #[test]

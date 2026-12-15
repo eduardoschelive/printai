@@ -5,7 +5,7 @@
 
 use crate::anim::{Tween, progress};
 use crate::annotation::{
-    Annotation, PALETTE, Shape as Drawn, Tool, WIDTHS, label_size, label_text_color, smooth_points,
+    Annotation, PALETTE, Shape as Drawn, Tool, WIDTHS, label_size, smooth_points,
 };
 use crate::desktop::{DeskRect, Desktop, Handle};
 use crate::edit_bar::{BarButton, EditBar, Popover, edit_bar, popover_layout, tooltip};
@@ -1235,15 +1235,21 @@ fn paint_annotation(
             ));
         }
         Drawn::Line(..) | Drawn::Arrow(..) => {
-            let shaft: Vec<Pos2> = annotation.shaft().into_iter().map(local).collect();
-            if let (Some(first), Some(last)) = (shaft.first(), shaft.last()) {
-                dot(*first);
-                if matches!(annotation.shape, Drawn::Line(..)) {
+            let is_line = matches!(annotation.shape, Drawn::Line(..));
+            let pieces = annotation.stroke_pieces();
+            let count = pieces.len();
+            for (i, piece) in pieces.into_iter().enumerate() {
+                let piece: Vec<Pos2> = piece.into_iter().map(local).collect();
+                // Round caps at the real ends only, not where the label cuts.
+                if let (true, Some(first)) = (i == 0, piece.first()) {
+                    dot(*first);
+                }
+                if let (true, Some(last)) = (is_line && i + 1 == count, piece.last()) {
                     dot(*last);
                 }
-            }
-            if shaft.len() >= 2 {
-                painter.add(Shape::line(shaft, stroke));
+                if piece.len() >= 2 {
+                    painter.add(Shape::line(piece, stroke));
+                }
             }
             if let Some(head) = annotation.head() {
                 painter.add(Shape::convex_polygon(
@@ -1251,22 +1257,6 @@ fn paint_annotation(
                     color,
                     Stroke::NONE,
                 ));
-            }
-            if let Some(pill) = annotation.label_box() {
-                let pill = map.rect_to_local(pill);
-                painter.rect_filled(pill, pill.height() / 2.0, color);
-                if show_label_text {
-                    let size = label_size(annotation.style.width) / map.px_per_point.y;
-                    let font = FontId::new(size, egui::FontFamily::Name(TEXT_FAMILY.into()));
-                    let text_color = label_text_color(color);
-                    painter.text(
-                        pill.center(),
-                        Align2::CENTER_CENTER,
-                        &annotation.label,
-                        font,
-                        text_color,
-                    );
-                }
             }
         }
         Drawn::Pen(points) => {
@@ -1279,6 +1269,18 @@ fn paint_annotation(
             }
         }
         Drawn::Text { .. } => {}
+    }
+    if show_label_text && let Some(label_box) = annotation.label_box() {
+        let size = label_size(annotation.style.width) / map.px_per_point.y;
+        let font = FontId::new(size, egui::FontFamily::Name(TEXT_FAMILY.into()));
+        let center = map.to_local(label_box.center());
+        painter.text(
+            center,
+            Align2::CENTER_CENTER,
+            &annotation.label,
+            font,
+            color,
+        );
     }
 }
 
@@ -1396,12 +1398,20 @@ fn paint_bar_icon(
     };
     match button {
         BarButton::Tool(Tool::Move) => {
-            painter.line_segment([at(1.5, 7.0), at(12.5, 7.0)], stroke);
-            painter.line_segment([at(7.0, 1.5), at(7.0, 12.5)], stroke);
-            head(at(0.5, 7.0), vec2(-1.0, 0.0));
-            head(at(13.5, 7.0), vec2(1.0, 0.0));
-            head(at(7.0, 0.5), vec2(0.0, -1.0));
-            head(at(7.0, 13.5), vec2(0.0, 1.0));
+            // A mouse pointer.
+            let pointer = [
+                at(3.0, 1.0),
+                at(3.0, 12.0),
+                at(5.8, 9.4),
+                at(7.8, 13.4),
+                at(9.6, 12.6),
+                at(7.6, 8.7),
+                at(11.4, 8.7),
+            ];
+            painter.add(Shape::closed_line(
+                pointer.to_vec(),
+                Stroke::new(1.4, color),
+            ));
         }
         BarButton::Tool(Tool::Rect) => {
             painter.rect_stroke(r.shrink(1.5 * s), 2.0 * s, stroke, StrokeKind::Middle);
