@@ -14,9 +14,9 @@ After selecting, an editing bar appears next to the selection:
 
 | Button | Shortcut | What it does |
 |---|---|---|
-| Move | **V** | Drag a drawing to move it, or drag elsewhere to move the selection (drawings come along) |
+| Move | **V** | Drag a drawing to move it, or drag elsewhere to move the selection (drawings come along). Click a line or arrow to get its handles: drag an end to reposition it (**Shift** snaps to 45°), drag the middle one to curve it. Double-click an arrow to write a label on it, or double-click text to edit it. |
 | Rectangle, Ellipse, Line, Arrow, Pen | **R**, **E**, **L**, **A**, **P** | Draw over the selection; hold **Shift** for squares, circles and straight (45°) lines and arrows |
-| Text | **T** | Click and type (Enter for a new line, Esc or click elsewhere to finish); size follows the width |
+| Text | **T** | Click and type (Enter for a new line, Esc or click elsewhere to finish); size follows the width. Click existing text to edit it. |
 | Color, Width | | Pick the color and stroke width for new drawings |
 | Undo, Redo | **Ctrl+Z**, **Ctrl+Y** / **Ctrl+Shift+Z** | Step through the drawings |
 | Cancel | **Esc**, right click | Close without copying |

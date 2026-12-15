@@ -49,13 +49,13 @@ mod tests {
 
     #[test]
     fn drawings_are_burned_in_at_their_desktop_position() {
-        let line = Annotation {
-            shape: Shape::Line(pos2(-90., -80.), pos2(-60., -80.)),
-            style: Style {
+        let line = Annotation::new(
+            Shape::Line(pos2(-90., -80.), pos2(-60., -80.)),
+            Style {
                 color: PALETTE[0],
                 width: 4.0,
             },
-        };
+        );
         let out = Session::new(white(), (-100, -100), vec![line]).export();
         assert_eq!(out.get_pixel(25, 20).0, [139, 92, 246, 255]);
         assert_eq!(out.get_pixel(25, 30).0, [255, 255, 255, 255]);

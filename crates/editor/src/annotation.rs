@@ -97,10 +97,97 @@ pub enum Shape {
 pub struct Annotation {
     pub shape: Shape,
     pub style: Style,
+    /// Lines and arrows: the control point that curves them (a quadratic
+    /// Bézier), in desktop pixels.
+    pub bend: Option<Pos2>,
+    /// Arrows: text shown in a pill at the arrow's middle.
+    pub label: String,
 }
 
+/// Curve samples used to draw, hit and measure bent lines and arrows.
+const CURVE_STEPS: usize = 32;
+
 impl Annotation {
+    pub fn new(shape: Shape, style: Style) -> Self {
+        Self {
+            shape,
+            style,
+            bend: None,
+            label: String::new(),
+        }
+    }
+
+    /// The ends of a line or arrow.
+    pub fn ends(&self) -> Option<(Pos2, Pos2)> {
+        match self.shape {
+            Shape::Line(a, b) | Shape::Arrow(a, b) => Some((a, b)),
+            _ => None,
+        }
+    }
+
+    /// The middle of a line or arrow, on the curve when it's bent.
+    pub fn mid(&self) -> Option<Pos2> {
+        let (a, b) = self.ends()?;
+        Some(match self.bend {
+            Some(c) => curve_point(a, c, b, 0.5),
+            None => a.lerp(b, 0.5),
+        })
+    }
+
+    /// A line or arrow as a polyline: two points when straight, the sampled
+    /// curve when bent.
+    pub fn path(&self) -> Vec<Pos2> {
+        let Some((a, b)) = self.ends() else {
+            return Vec::new();
+        };
+        match self.bend {
+            Some(c) => (0..=CURVE_STEPS)
+                .map(|i| curve_point(a, c, b, i as f32 / CURVE_STEPS as f32))
+                .collect(),
+            None => vec![a, b],
+        }
+    }
+
+    /// An arrow's head, pointing along the curve at the tip.
+    pub fn head(&self) -> Option<[Pos2; 3]> {
+        let Shape::Arrow(a, b) = self.shape else {
+            return None;
+        };
+        let from = self
+            .bend
+            .filter(|c| c.distance(b) > f32::EPSILON)
+            .unwrap_or(a);
+        arrow_head(from, b, self.style.width)
+    }
+
+    /// An arrow's shaft: its path, stopped short of the tip so the stroke's
+    /// round cap stays inside the head. Lines are their whole path.
+    pub fn shaft(&self) -> Vec<Pos2> {
+        let mut path = self.path();
+        let Shape::Arrow(_, tip) = self.shape else {
+            return path;
+        };
+        let back = head_length(self.style.width) * 0.6;
+        // Drop curve samples that fall inside the head...
+        while path.len() > 2 && path[path.len() - 2].distance(tip) <= back {
+            path.pop();
+        }
+        // ...then end `back` before the tip, along the last segment.
+        if let [.., before, last] = path.as_mut_slice() {
+            let room = before.distance(tip);
+            *last = if room > back {
+                tip - (tip - *before).normalized() * back
+            } else {
+                *before
+            };
+        }
+        path
+    }
+
     fn translate(&mut self, d: Vec2) {
+        if let Some(c) = self.bend.as_mut() {
+            *c += d;
+        }
         match &mut self.shape {
             Shape::Rect(a, b) | Shape::Ellipse(a, b) | Shape::Line(a, b) | Shape::Arrow(a, b) => {
                 *a += d;
@@ -135,7 +222,12 @@ impl Annotation {
                 let norm = ((d.x / rx).powi(2) + (d.y / ry).powi(2)).sqrt();
                 (norm - 1.0).abs() * rx.min(ry) <= reach
             }
-            Shape::Line(a, b) | Shape::Arrow(a, b) => segment_distance(p, *a, *b) <= reach,
+            Shape::Line(..) | Shape::Arrow(..) => {
+                self.path()
+                    .windows(2)
+                    .any(|w| segment_distance(p, w[0], w[1]) <= reach)
+                    || self.label_hit(p)
+            }
             Shape::Pen(points) => points
                 .windows(2)
                 .any(|w| segment_distance(p, w[0], w[1]) <= reach),
@@ -147,12 +239,34 @@ impl Annotation {
     fn bounds(&self) -> egui::Rect {
         let half = self.style.width / 2.0;
         match &self.shape {
-            Shape::Rect(a, b) | Shape::Ellipse(a, b) | Shape::Line(a, b) | Shape::Arrow(a, b) => {
+            Shape::Rect(a, b) | Shape::Ellipse(a, b) => {
                 egui::Rect::from_two_pos(*a, *b).expand(half)
+            }
+            Shape::Line(..) | Shape::Arrow(..) => {
+                let curve = egui::Rect::from_points(&self.path()).expand(half);
+                match self.label_box() {
+                    Some(pill) => curve.union(pill),
+                    None => curve,
+                }
             }
             Shape::Pen(points) => egui::Rect::from_points(points).expand(half),
             Shape::Text { pos, text, size } => crate::render::text_bounds(*pos, text, *size),
         }
+    }
+
+    /// The pill behind an arrow's label, when it has one.
+    pub fn label_box(&self) -> Option<egui::Rect> {
+        if self.label.is_empty() {
+            return None;
+        }
+        let size = label_size(self.style.width);
+        let text = crate::render::text_bounds(Pos2::ZERO, &self.label, size);
+        let pill = text.size() + Vec2::new(size * 0.8, size * 0.35);
+        Some(egui::Rect::from_center_size(self.mid()?, pill))
+    }
+
+    fn label_hit(&self, p: Pos2) -> bool {
+        self.label_box().is_some_and(|r| r.contains(p))
     }
 
     /// Big enough to be intentional.
@@ -193,7 +307,7 @@ impl Annotations {
             Tool::Arrow => Shape::Arrow(p, p),
             Tool::Pen => Shape::Pen(vec![p]),
         };
-        self.drawing = Some(Annotation { shape, style });
+        self.drawing = Some(Annotation::new(shape, style));
     }
 
     /// Starts typing text at `p`, keeping any text already being typed.
@@ -204,7 +318,7 @@ impl Annotations {
             text: String::new(),
             size: text_size(style.width),
         };
-        self.drawing = Some(Annotation { shape, style });
+        self.drawing = Some(Annotation::new(shape, style));
     }
 
     /// Opens finished text `index` for editing again (undo brings back the
@@ -345,6 +459,42 @@ impl Annotations {
         }
     }
 
+    /// Bends (or straightens, with `None`) line or arrow `index`.
+    pub fn set_bend(&mut self, index: usize, bend: Option<Pos2>) {
+        if let Some(a) = self.done.get_mut(index) {
+            a.bend = bend;
+        }
+    }
+
+    /// Changes the ends of line or arrow `index`.
+    pub fn set_ends(&mut self, index: usize, from: Pos2, to: Pos2) {
+        if let Some(a) = self.done.get_mut(index)
+            && let Shape::Line(a0, b0) | Shape::Arrow(a0, b0) = &mut a.shape
+        {
+            *a0 = from;
+            *b0 = to;
+        }
+    }
+
+    /// Finished shape `index`.
+    pub fn get(&self, index: usize) -> Option<&Annotation> {
+        self.done.get(index)
+    }
+
+    /// The label of arrow `index`, for typing into.
+    pub fn label_mut(&mut self, index: usize) -> Option<&mut String> {
+        self.done
+            .get_mut(index)
+            .filter(|a| matches!(a.shape, Shape::Arrow(..)))
+            .map(|a| &mut a.label)
+    }
+
+    /// Takes an undo step now (before an edit made through `label_mut`,
+    /// `set_ends` or `set_bend`).
+    pub fn begin_edit(&mut self) {
+        self.checkpoint();
+    }
+
     pub fn move_by(&mut self, index: usize, d: Vec2) {
         if let Some(a) = self.done.get_mut(index) {
             a.translate(d);
@@ -384,6 +534,35 @@ fn head_length(width: f32) -> f32 {
     (width * 5.0).max(18.0)
 }
 
+/// The point at `t` on the quadratic Bézier from `a` through control `c` to
+/// `b`.
+pub fn curve_point(a: Pos2, c: Pos2, b: Pos2, t: f32) -> Pos2 {
+    let u = 1.0 - t;
+    (a.to_vec2() * (u * u) + c.to_vec2() * (2.0 * u * t) + b.to_vec2() * (t * t)).to_pos2()
+}
+
+/// The control point that makes the curve from `a` to `b` pass through `m`
+/// at its middle.
+pub fn bend_through(a: Pos2, b: Pos2, m: Pos2) -> Pos2 {
+    (m.to_vec2() * 2.0 - (a.to_vec2() + b.to_vec2()) * 0.5).to_pos2()
+}
+
+/// Font size of an arrow's label, a bit smaller than free text.
+pub fn label_size(width: f32) -> f32 {
+    text_size(width) * 0.7
+}
+
+/// White text on dark pills, near-black on light ones (yellow, white).
+pub fn label_text_color(fill: Color32) -> Color32 {
+    let [r, g, b, _] = fill.to_array();
+    let luma = 0.299 * f32::from(r) + 0.587 * f32::from(g) + 0.114 * f32::from(b);
+    if luma > 160.0 {
+        Color32::from_rgb(17, 17, 17)
+    } else {
+        Color32::WHITE
+    }
+}
+
 /// The far corner of a square from `a` towards `p`.
 fn square_corner(a: Pos2, p: Pos2) -> Pos2 {
     let d = p - a;
@@ -393,7 +572,7 @@ fn square_corner(a: Pos2, p: Pos2) -> Pos2 {
 }
 
 /// `p` moved onto the nearest 45° direction from `a`, keeping the length.
-fn snap_45(a: Pos2, p: Pos2) -> Pos2 {
+pub(crate) fn snap_45(a: Pos2, p: Pos2) -> Pos2 {
     let d = p - a;
     let step = std::f32::consts::FRAC_PI_4;
     let angle = (d.y.atan2(d.x) / step).round() * step;
@@ -840,6 +1019,73 @@ mod tests {
         assert!(a.undo());
         assert!(a.undo());
         assert!(a.is_empty());
+    }
+
+    #[test]
+    fn bending_makes_the_curve_pass_through_the_dragged_point() {
+        let (a, b, m) = (pos2(0., 0.), pos2(100., 0.), pos2(50., 40.));
+        let c = bend_through(a, b, m);
+        assert!(curve_point(a, c, b, 0.5).distance(m) < 1e-3);
+        let mut arrow = Annotation::new(Shape::Arrow(a, b), style());
+        assert_eq!(arrow.mid(), Some(pos2(50., 0.)));
+        arrow.bend = Some(c);
+        assert!(arrow.mid().unwrap().distance(m) < 1e-3);
+    }
+
+    #[test]
+    fn curved_arrows_are_hit_along_the_curve() {
+        let mut a = Annotations::default();
+        draw(&mut a, Tool::Arrow, &[(0., 0.), (100., 0.)]);
+        a.set_bend(
+            0,
+            Some(bend_through(pos2(0., 0.), pos2(100., 0.), pos2(50., 40.))),
+        );
+        assert_eq!(a.hit(pos2(50., 40.)), Some(0));
+        assert_eq!(
+            a.hit(pos2(50., 0.)),
+            None,
+            "the straight line is no longer there"
+        );
+    }
+
+    #[test]
+    fn arrow_shafts_end_inside_the_head_straight_or_curved() {
+        let mut arrow = Annotation::new(Shape::Arrow(pos2(0., 0.), pos2(100., 0.)), style());
+        let back = head_length(style().width) * 0.6;
+        let shaft = arrow.shaft();
+        assert_eq!(shaft.len(), 2);
+        assert!((shaft[1].distance(pos2(100., 0.)) - back).abs() < 1e-3);
+        arrow.bend = Some(pos2(50., 80.));
+        let shaft = arrow.shaft();
+        assert!(shaft.len() > 2);
+        assert!((shaft.last().unwrap().distance(pos2(100., 0.)) - back).abs() < 1e-3);
+        assert_eq!(shaft[0], pos2(0., 0.));
+    }
+
+    #[test]
+    fn curved_arrow_heads_follow_the_curve() {
+        let mut arrow = Annotation::new(Shape::Arrow(pos2(0., 0.), pos2(100., 0.)), style());
+        arrow.bend = Some(pos2(100., 100.));
+        let [tip, left, right] = arrow.head().unwrap();
+        assert_eq!(tip, pos2(100., 0.));
+        // Coming from straight below: the head's base sits below the tip.
+        assert!(left.y > 0.0 && right.y > 0.0);
+    }
+
+    #[test]
+    fn moving_carries_the_bend_and_the_label() {
+        let mut a = Annotations::default();
+        draw(&mut a, Tool::Arrow, &[(0., 0.), (100., 0.)]);
+        a.set_bend(0, Some(pos2(50., 80.)));
+        a.translate(vec2(10., 10.));
+        assert_eq!(a.iter().next().unwrap().bend, Some(pos2(60., 90.)));
+    }
+
+    #[test]
+    fn labels_use_a_contrasting_text_color() {
+        assert_eq!(label_text_color(PALETTE[0]), Color32::WHITE);
+        assert_ne!(label_text_color(PALETTE[3]), Color32::WHITE); // yellow
+        assert_ne!(label_text_color(PALETTE[6]), Color32::WHITE); // white
     }
 
     #[test]

@@ -5,9 +5,9 @@
 
 use crate::anim::{Tween, progress};
 use crate::annotation::{
-    Annotation, PALETTE, Shape as Drawn, Tool, WIDTHS, arrow_head, arrow_shaft_end, smooth_points,
+    Annotation, PALETTE, Shape as Drawn, Tool, WIDTHS, label_size, label_text_color, smooth_points,
 };
-use crate::desktop::{DeskRect, Desktop};
+use crate::desktop::{DeskRect, Desktop, Handle};
 use crate::edit_bar::{BarButton, EditBar, Popover, edit_bar, popover_layout, tooltip};
 use crate::fonts::TEXT_FAMILY;
 use egui::epaint::{RectShape, Shadow};
@@ -327,7 +327,16 @@ fn text_editor(ui: &mut egui::Ui, state: &mut OverlayState, desk: &mut Desktop, 
     let right = desk.selection().map_or(map.screen.max.x, |sel| {
         map.rect_to_local(sel).max.x.min(map.screen.max.x)
     });
-    let width = (right - at.x).max(font.size);
+    let width = if desk.editing_label().is_some() {
+        // Labels grow from their center: as wide as the text plus a letter.
+        let text = desk
+            .editing_text_mut()
+            .map(|t| crate::render::text_bounds(Pos2::ZERO, t, size).width())
+            .unwrap_or(0.0);
+        (text + size) / map.px_per_point.x
+    } else {
+        (right - at.x).max(font.size)
+    };
     let Some(text) = desk.editing_text_mut() else {
         return;
     };
@@ -725,8 +734,11 @@ fn paint(
             let count = desk.annotations().iter().count();
             for (i, annotation) in desk.annotations().iter().enumerate() {
                 // The text being typed here is shown by its text box instead.
-                if !(typing_here && i + 1 == count && desk.is_editing_text()) {
-                    paint_annotation(&clipped, map, annotation);
+                let typing_this =
+                    typing_here && i + 1 == count && desk.annotations().is_editing_text();
+                if !typing_this {
+                    let label_text = desk.editing_label() != Some(i);
+                    paint_annotation(&clipped, map, annotation, label_text);
                 }
             }
         }
@@ -747,6 +759,29 @@ fn paint(
         ];
         let stroke = Stroke::new(1.5, ACCENT_LIGHT.gamma_multiply(fade));
         painter.extend(Shape::dashed_line(&outline, stroke, 5.0, 4.0));
+    }
+
+    // The picked line's or arrow's handles: white ends, a purple middle that
+    // bends it.
+    let hovered_handle = input.hover.and_then(|p| desk.handle_at(map.to_global(p)));
+    for (handle, at) in desk.handles() {
+        let at = map.to_local(at);
+        let grow = if hovered_handle == Some(handle) {
+            1.25
+        } else {
+            1.0
+        };
+        let (fill, ring) = match handle {
+            Handle::Middle => (ACCENT, Color32::WHITE),
+            _ => (Color32::WHITE, ACCENT),
+        };
+        painter.circle_filled(
+            at + vec2(0.0, 1.0),
+            7.5 * grow,
+            Color32::from_black_alpha((70.0 * fade) as u8),
+        );
+        painter.circle_filled(at, 6.0 * grow, fill.gamma_multiply(fade));
+        painter.circle_stroke(at, 6.0 * grow, Stroke::new(2.0, ring.gamma_multiply(fade)));
     }
 
     if mode == CaptureMode::Area
@@ -787,6 +822,8 @@ fn paint(
     ctx.set_cursor_icon(
         if hovered_button.is_some() || hovered_mode.is_some() || over_popover {
             CursorIcon::PointingHand
+        } else if hovered_handle.is_some() {
+            CursorIcon::Grab
         } else if desk.shape_under_pointer().is_some() {
             CursorIcon::Move
         } else if drawing_tool {
@@ -1157,7 +1194,14 @@ fn paint_mode_icon(painter: &Painter, mode: CaptureMode, r: Rect, color: Color32
 
 /// A drawing, mapped onto this monitor. Round caps and joins, like the
 /// exported image.
-fn paint_annotation(painter: &Painter, map: Mapping, annotation: &Annotation) {
+/// `show_label_text` is false for the arrow whose label is being typed (its
+/// text box shows the text).
+fn paint_annotation(
+    painter: &Painter,
+    map: Mapping,
+    annotation: &Annotation,
+    show_label_text: bool,
+) {
     if let Drawn::Text { pos, text, size } = &annotation.shape {
         let font = FontId::new(
             *size / map.px_per_point.y,
@@ -1190,21 +1234,39 @@ fn paint_annotation(painter: &Painter, map: Mapping, annotation: &Annotation) {
                 stroke,
             ));
         }
-        Drawn::Line(a, b) => {
-            painter.line_segment([local(*a), local(*b)], stroke);
-            dot(local(*a));
-            dot(local(*b));
-        }
-        Drawn::Arrow(a, b) => {
-            let end = arrow_shaft_end(*a, *b, annotation.style.width);
-            painter.line_segment([local(*a), local(end)], stroke);
-            dot(local(*a));
-            if let Some(head) = arrow_head(*a, *b, annotation.style.width) {
+        Drawn::Line(..) | Drawn::Arrow(..) => {
+            let shaft: Vec<Pos2> = annotation.shaft().into_iter().map(local).collect();
+            if let (Some(first), Some(last)) = (shaft.first(), shaft.last()) {
+                dot(*first);
+                if matches!(annotation.shape, Drawn::Line(..)) {
+                    dot(*last);
+                }
+            }
+            if shaft.len() >= 2 {
+                painter.add(Shape::line(shaft, stroke));
+            }
+            if let Some(head) = annotation.head() {
                 painter.add(Shape::convex_polygon(
                     head.map(local).to_vec(),
                     color,
                     Stroke::NONE,
                 ));
+            }
+            if let Some(pill) = annotation.label_box() {
+                let pill = map.rect_to_local(pill);
+                painter.rect_filled(pill, pill.height() / 2.0, color);
+                if show_label_text {
+                    let size = label_size(annotation.style.width) / map.px_per_point.y;
+                    let font = FontId::new(size, egui::FontFamily::Name(TEXT_FAMILY.into()));
+                    let text_color = label_text_color(color);
+                    painter.text(
+                        pill.center(),
+                        Align2::CENTER_CENTER,
+                        &annotation.label,
+                        font,
+                        text_color,
+                    );
+                }
             }
         }
         Drawn::Pen(points) => {
@@ -2039,6 +2101,44 @@ mod tests {
         h.frame(click(24., 76.));
         h.frame(click(24., 76.));
         assert!(h.desk.is_editing_text());
+    }
+
+    /// An arrow from local (20,65) towards (60,65), kept inside the
+    /// selection: global (40,130)-(100,130). Then the move tool and a click
+    /// that picks it.
+    fn picked_arrow(h: &mut Harness) {
+        select(h);
+        h.frame(vec![key(Key::A)]);
+        drag(h, (20., 65.), (60., 65.));
+        h.frame(vec![key(Key::V)]);
+        h.frame(click(30., 65.));
+    }
+
+    #[test]
+    fn dragging_an_arrow_handle_moves_its_tip() {
+        let mut h = Harness::new();
+        picked_arrow(&mut h);
+        assert_eq!(h.desk.handles().len(), 3);
+        // The tip handle is at local (50,65); move it to (45,85).
+        drag(&mut h, (50., 65.), (45., 85.));
+        assert_eq!(
+            last_shape(&h),
+            Drawn::Arrow(pos2(40., 130.), pos2(90., 170.))
+        );
+    }
+
+    #[test]
+    fn double_clicking_an_arrow_types_its_label() {
+        let mut h = Harness::new();
+        picked_arrow(&mut h);
+        h.time += 1.0;
+        h.frame(click(30., 65.));
+        h.frame(click(30., 65.));
+        assert_eq!(h.desk.editing_label(), Some(0));
+        h.frame(vec![Event::Text("aqui".into())]);
+        h.frame(vec![key(Key::Escape)]);
+        assert!(!h.desk.is_editing_text());
+        assert_eq!(h.desk.annotations().iter().next().unwrap().label, "aqui");
     }
 
     #[test]

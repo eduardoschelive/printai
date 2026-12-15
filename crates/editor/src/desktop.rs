@@ -4,7 +4,9 @@
 //! the part that falls on its monitor.
 
 use crate::anim::Tween;
-use crate::annotation::{Annotations, Style, Tool};
+use crate::annotation::{
+    Annotations, Shape, Style, Tool, bend_through, label_size, label_text_color, snap_45,
+};
 pub use crate::overlay_ui::CaptureMode;
 use egui::{Pos2, Rect, Vec2, pos2};
 
@@ -12,6 +14,18 @@ use egui::{Pos2, Rect, Vec2, pos2};
 pub const MIN_SELECTION_PX: f32 = 4.0;
 /// How long a monitor takes to light up or dim down.
 const LIT_TIME: f32 = 0.15;
+
+/// How close (in pixels) the pointer must be to grab a line's handle.
+const HANDLE_REACH: f32 = 12.0;
+
+/// A control point of the picked line or arrow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Handle {
+    Start,
+    /// Dragging it bends the line through the pointer.
+    Middle,
+    End,
+}
 
 /// A rectangle on the desktop in whole physical pixels; may be negative.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,6 +84,14 @@ pub struct Desktop {
     /// A drawing being dragged with the move tool: its index, where the
     /// pointer was last, and where the drag started.
     moving_shape: Option<(usize, Pos2, Pos2)>,
+    /// The drawing last clicked with the move tool; lines and arrows show
+    /// their handles.
+    picked: Option<usize>,
+    /// A handle being dragged: the drawing, which handle, where the drag
+    /// started, and where the handle was then.
+    dragging_handle: Option<(usize, Handle, Pos2, Pos2)>,
+    /// An arrow whose label is being typed, and its label before.
+    editing_label: Option<(usize, String)>,
     /// The monitor showing the mode bar and hint: where PrintScreen was
     /// pressed (the cursor's monitor), else the first one.
     controls: usize,
@@ -104,6 +126,9 @@ impl Desktop {
             annotations: Annotations::default(),
             constrain: false,
             moving_shape: None,
+            picked: None,
+            dragging_handle: None,
+            editing_label: None,
             lit,
             revision: 0,
         }
@@ -157,7 +182,68 @@ impl Desktop {
         self.moving = None;
         self.selected = None;
         self.annotations.clear();
+        self.forget_picked();
         self.changed();
+    }
+
+    /// Drops the picked drawing and anything in progress on it (its index
+    /// may no longer be valid).
+    fn forget_picked(&mut self) {
+        self.picked = None;
+        self.dragging_handle = None;
+        self.editing_label = None;
+    }
+
+    /// The handles of the picked line or arrow: start, middle, end.
+    pub fn handles(&self) -> Vec<(Handle, Pos2)> {
+        let Some(a) = self.picked.and_then(|i| self.annotations.get(i)) else {
+            return Vec::new();
+        };
+        match (a.ends(), a.mid()) {
+            (Some((from, to)), Some(mid)) => vec![
+                (Handle::Start, from),
+                (Handle::Middle, mid),
+                (Handle::End, to),
+            ],
+            _ => Vec::new(),
+        }
+    }
+
+    /// The picked line's handle near `p`, if any.
+    pub fn handle_at(&self, p: Pos2) -> Option<Handle> {
+        self.handles()
+            .into_iter()
+            .map(|(h, at)| (h, at.distance(p)))
+            .filter(|(_, d)| *d <= HANDLE_REACH)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(h, _)| h)
+    }
+
+    /// Moves handle `handle` of line or arrow `index` to `p` (kept inside the
+    /// selection, like the drawings).
+    fn drag_handle_to(&mut self, index: usize, handle: Handle, p: Pos2) {
+        let p = self.clamp_to_selection(p);
+        let Some((from, to)) = self.annotations.get(index).and_then(|a| a.ends()) else {
+            return;
+        };
+        match handle {
+            Handle::Start => {
+                let p = if self.constrain { snap_45(to, p) } else { p };
+                self.annotations.set_ends(index, p, to);
+            }
+            Handle::End => {
+                let p = if self.constrain { snap_45(from, p) } else { p };
+                self.annotations.set_ends(index, from, p);
+            }
+            Handle::Middle => self
+                .annotations
+                .set_bend(index, Some(bend_through(from, to, p))),
+        }
+    }
+
+    /// The arrow whose label is being typed.
+    pub fn editing_label(&self) -> Option<usize> {
+        self.editing_label.as_ref().map(|(i, _)| *i)
     }
 
     pub fn tool(&self) -> Tool {
@@ -166,6 +252,9 @@ impl Desktop {
 
     pub fn set_tool(&mut self, tool: Tool) {
         self.commit_text();
+        if tool != Tool::Move {
+            self.picked = None;
+        }
         self.tool = tool;
         self.changed();
     }
@@ -187,28 +276,47 @@ impl Desktop {
     }
 
     pub fn is_editing_text(&self) -> bool {
-        self.annotations.is_editing_text()
+        self.annotations.is_editing_text() || self.editing_label.is_some()
     }
 
-    /// The text being typed, to edit in place.
+    /// The text being typed (free text or an arrow's label), to edit in place.
     pub fn editing_text_mut(&mut self) -> Option<&mut String> {
         self.changed();
-        self.annotations.editing_text_mut()
+        match self.editing_label {
+            Some((index, _)) => self.annotations.label_mut(index),
+            None => self.annotations.editing_text_mut(),
+        }
     }
 
-    /// Where the text being typed is, its font size and color.
+    /// Where the text being typed starts (its top-left), its font size and
+    /// its color. An arrow's label is centered on the arrow.
     pub fn editing_text(&self) -> Option<(Pos2, f32, egui::Color32)> {
+        if let Some((index, _)) = &self.editing_label {
+            let arrow = self.annotations.get(*index)?;
+            let size = label_size(arrow.style.width);
+            let text = crate::render::text_bounds(Pos2::ZERO, &arrow.label, size);
+            let width = text.width().max(size * 0.6);
+            let top_left = arrow.mid()? - egui::vec2(width, text.height()) / 2.0;
+            return Some((top_left, size, label_text_color(arrow.style.color)));
+        }
         self.annotations.iter().last().and_then(|a| match &a.shape {
-            crate::annotation::Shape::Text { pos, size, .. } if self.is_editing_text() => {
+            Shape::Text { pos, size, .. } if self.annotations.is_editing_text() => {
                 Some((*pos, *size, a.style.color))
             }
             _ => None,
         })
     }
 
-    /// Keeps the text being typed (dropped if empty).
+    /// Keeps the text being typed (free text is dropped if empty).
     pub fn commit_text(&mut self) {
-        if self.annotations.is_editing_text() {
+        if let Some((index, before)) = self.editing_label.take() {
+            let unchanged = self
+                .annotations
+                .get(index)
+                .is_some_and(|a| a.label == before);
+            self.annotations.end_move(!unchanged);
+            self.changed();
+        } else if self.annotations.is_editing_text() {
             self.annotations.finish();
             self.changed();
         }
@@ -239,12 +347,14 @@ impl Desktop {
     }
 
     pub fn undo(&mut self) {
+        self.forget_picked();
         if self.annotations.undo() {
             self.changed();
         }
     }
 
     pub fn redo(&mut self) {
+        self.forget_picked();
         if self.annotations.redo() {
             self.changed();
         }
@@ -252,7 +362,10 @@ impl Desktop {
 
     /// Dragging, moving, or drawing.
     pub fn is_busy(&self) -> bool {
-        self.is_dragging() || self.annotations.is_drawing() || self.moving_shape.is_some()
+        self.is_dragging()
+            || self.annotations.is_drawing()
+            || self.moving_shape.is_some()
+            || self.dragging_handle.is_some()
     }
 
     /// The drawing the move tool would grab (or is dragging).
@@ -317,6 +430,11 @@ impl Desktop {
             self.annotations.move_by(index, p - last);
             self.moving_shape = Some((index, p, start));
         }
+        if let Some((index, handle, start, origin)) = self.dragging_handle {
+            // Follow the pointer's movement, so grabbing a handle slightly
+            // off-center doesn't make it jump.
+            self.drag_handle_to(index, handle, origin + (p - start));
+        }
         if let (Some(grab), Some(sel)) = (self.moving, self.selected) {
             let moved = self.clamp_rect(Rect::from_min_size(p - grab, sel.size()));
             self.annotations.translate(moved.min - sel.min);
@@ -329,18 +447,27 @@ impl Desktop {
         self.changed();
     }
 
-    /// Primary button down at `p` (not on a toolbar or mode button).
-    /// A double click at `p`: with the move tool, on text, edits it.
+    /// A double click at `p`: with the move tool, on text, edits it; on an
+    /// arrow, types its label.
     pub fn double_click(&mut self, p: Pos2) {
-        if self.tool == Tool::Move
-            && let Some(index) = self.annotations.hit(p)
-            && self.annotations.reopen_text(index)
-        {
-            self.moving_shape = None;
-            self.changed();
+        if self.tool != Tool::Move {
+            return;
         }
+        let Some(index) = self.annotations.hit(p) else {
+            return;
+        };
+        self.moving_shape = None;
+        if self.annotations.reopen_text(index) {
+            self.picked = None;
+        } else if let Some(label) = self.annotations.label_mut(index).map(|l| l.clone()) {
+            self.annotations.begin_edit();
+            self.editing_label = Some((index, label));
+            self.picked = Some(index);
+        }
+        self.changed();
     }
 
+    /// Primary button down at `p` (not on a toolbar or mode button).
     pub fn press(&mut self, p: Pos2) {
         // A press outside the text box (the overlay keeps presses inside it)
         // finishes the text being typed.
@@ -359,14 +486,25 @@ impl Desktop {
             return;
         }
         if self.tool == Tool::Move
+            && let (Some(index), Some(handle)) = (self.picked, self.handle_at(p))
+            && let Some(&(_, origin)) = self.handles().iter().find(|(h, _)| *h == handle)
+        {
+            self.annotations.begin_edit();
+            self.dragging_handle = Some((index, handle, p, origin));
+            self.changed();
+            return;
+        }
+        if self.tool == Tool::Move
             && self.selected.is_some()
             && let Some(index) = self.annotations.hit(p)
         {
             self.annotations.begin_move(index);
             self.moving_shape = Some((index, p, p));
+            self.picked = Some(index);
             self.changed();
             return;
         }
+        self.picked = None;
         if self.tool != Tool::Move && self.selected.is_some() {
             let p = self.clamp_to_selection(p);
             self.annotations.begin(self.tool, p, self.style);
@@ -395,6 +533,14 @@ impl Desktop {
 
     /// Primary button up at `p`.
     pub fn release(&mut self, p: Pos2) {
+        if let Some((index, handle, start, origin)) = self.dragging_handle.take() {
+            if p != start {
+                self.drag_handle_to(index, handle, origin + (p - start));
+            }
+            self.annotations.end_move(p != start);
+            self.changed();
+            return;
+        }
         if let Some((index, last, start)) = self.moving_shape.take() {
             self.annotations.move_by(index, p - last);
             self.annotations.end_move(p != start);
@@ -432,6 +578,9 @@ impl Desktop {
                 self.moving = None;
                 if let Some((_, last, start)) = self.moving_shape.take() {
                     self.annotations.end_move(last != start);
+                }
+                if self.dragging_handle.take().is_some() {
+                    self.annotations.end_move(true);
                 }
                 self.annotations.finish();
                 self.changed();
@@ -549,6 +698,7 @@ impl Desktop {
 mod tests {
     use super::*;
     use crate::annotation::{PALETTE, Shape, Tool, WIDTHS};
+    use crate::desktop::Handle;
     use egui::{Rect, pos2, vec2};
 
     /// The user's layout: 3440x1440 main at (0,0); 1920x1080 to its left,
@@ -1083,6 +1233,109 @@ mod tests {
         assert_eq!(d.shape_under_pointer(), None);
         drag(&mut d, (200., 300.), (210., 300.));
         assert_eq!(d.confirm().map(|r| r.x), Some(110));
+    }
+
+    /// An arrow from (150,150) to (300,150) inside the selection, then the
+    /// move tool, then a click on the arrow to select it.
+    fn selected_arrow(d: &mut Desktop) {
+        arrow_then_move_tool(d);
+        d.pointer_moved(0, Some(pos2(200., 150.)));
+        d.press(pos2(200., 150.));
+        d.release(pos2(200., 150.));
+    }
+
+    fn arrow(d: &Desktop) -> crate::annotation::Annotation {
+        d.annotations().iter().next().unwrap().clone()
+    }
+
+    fn drag_handle(d: &mut Desktop, from: (f32, f32), to: (f32, f32)) {
+        drag(d, from, to);
+    }
+
+    #[test]
+    fn clicking_an_arrow_shows_its_handles() {
+        let mut d = desk(CaptureMode::Area);
+        selected_arrow(&mut d);
+        let handles = d.handles();
+        assert_eq!(
+            handles,
+            vec![
+                (Handle::Start, pos2(150., 150.)),
+                (Handle::Middle, pos2(225., 150.)),
+                (Handle::End, pos2(300., 150.)),
+            ]
+        );
+        // A click away from any drawing deselects it.
+        d.press(pos2(400., 350.));
+        d.release(pos2(400., 350.));
+        assert!(d.handles().is_empty());
+    }
+
+    #[test]
+    fn dragging_the_end_handle_moves_only_the_tip() {
+        let mut d = desk(CaptureMode::Area);
+        selected_arrow(&mut d);
+        drag_handle(&mut d, (300., 150.), (320., 250.));
+        assert_eq!(
+            arrow(&d).shape,
+            Shape::Arrow(pos2(150., 150.), pos2(320., 250.))
+        );
+        d.undo();
+        assert_eq!(
+            arrow(&d).shape,
+            Shape::Arrow(pos2(150., 150.), pos2(300., 150.))
+        );
+    }
+
+    #[test]
+    fn shift_snaps_a_dragged_end_to_45_degrees() {
+        let mut d = desk(CaptureMode::Area);
+        selected_arrow(&mut d);
+        d.set_constrain(true);
+        // From the start (150, 150), (160, 290) is ~86°: it snaps to 90°.
+        drag_handle(&mut d, (300., 150.), (160., 290.));
+        let Shape::Arrow(a, b) = arrow(&d).shape else {
+            panic!()
+        };
+        assert!((b.x - a.x).abs() < 1e-3, "snapped straight down: {b:?}");
+    }
+
+    #[test]
+    fn dragging_the_middle_handle_bends_through_the_pointer() {
+        let mut d = desk(CaptureMode::Area);
+        selected_arrow(&mut d);
+        drag_handle(&mut d, (225., 150.), (225., 220.));
+        let mid = arrow(&d).mid().unwrap();
+        assert!(mid.distance(pos2(225., 220.)) < 1e-3);
+        assert_eq!(d.handles()[1], (Handle::Middle, mid));
+    }
+
+    #[test]
+    fn grabbing_a_handle_off_center_does_not_make_it_jump() {
+        let mut d = desk(CaptureMode::Area);
+        selected_arrow(&mut d);
+        let before = arrow(&d);
+        drag_handle(&mut d, (219., 150.), (219., 150.));
+        assert_eq!(arrow(&d), before);
+        drag_handle(&mut d, (219., 150.), (219., 190.));
+        let mid = arrow(&d).mid().unwrap();
+        assert!(
+            mid.distance(pos2(225., 190.)) < 1e-3,
+            "moved by the drag, from the handle: {mid:?}"
+        );
+    }
+
+    #[test]
+    fn double_clicking_an_arrow_types_its_label() {
+        let mut d = desk(CaptureMode::Area);
+        selected_arrow(&mut d);
+        d.double_click(pos2(200., 150.));
+        assert!(d.is_editing_text());
+        assert_eq!(d.editing_label(), Some(0));
+        d.editing_text_mut().unwrap().push_str("aqui");
+        d.commit_text();
+        assert!(!d.is_editing_text());
+        assert_eq!(arrow(&d).label, "aqui");
     }
 
     #[test]
