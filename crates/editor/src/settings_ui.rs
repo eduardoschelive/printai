@@ -1,6 +1,7 @@
-//! The settings screen: a custom title bar, a sidebar of sections, and cards
-//! of rows (title, description, control). Every control reports what the user
-//! did as a `SettingsAction`; the app applies it and hands back a fresh
+//! The settings screen: a title bar, a plain list of sections on the left
+//! (the open one framed by capture corners, like a selection), and rows of
+//! settings on the right. Every control reports what the user did as a
+//! `SettingsAction`; the app applies it and hands back a fresh
 //! `SettingsModel`. Independent of windows and GPU so it can be tested
 //! headless.
 
@@ -10,49 +11,56 @@ use crate::fonts::TEXT_FAMILY;
 use crate::overlay_ui::CaptureMode;
 use egui::{
     Align2, Color32, CursorIcon, FontFamily, FontId, Id, Painter, Pos2, Rect, Response, Sense,
-    Shape, Stroke, StrokeKind, Vec2, lerp, pos2, vec2,
+    Shape, Stroke, Vec2, lerp, pos2, vec2,
 };
 
 /// The window's size in points.
 pub const WINDOW_SIZE: [f32; 2] = [860.0, 580.0];
 
-// Palette.
-const BACKGROUND: Color32 = Color32::from_rgb(19, 17, 23);
-const SIDEBAR: Color32 = Color32::from_rgb(24, 21, 30);
-const CARD: Color32 = Color32::from_rgb(30, 27, 36);
-const BORDER: Color32 = Color32::from_rgb(44, 40, 52);
-const CONTROL: Color32 = Color32::from_rgb(42, 37, 50);
-const CONTROL_HOVER: Color32 = Color32::from_rgb(54, 48, 64);
-const TRACK_OFF: Color32 = Color32::from_rgb(58, 53, 66);
+// Palette: one dark ground, one surface for controls, purple only where
+// something is on or chosen.
+const BACKGROUND: Color32 = Color32::from_rgb(18, 16, 20);
+const SURFACE: Color32 = Color32::from_rgb(31, 28, 35);
+const SURFACE_HOVER: Color32 = Color32::from_rgb(42, 38, 47);
+const DIVIDER: Color32 = Color32::from_rgb(33, 30, 37);
+const TRACK_OFF: Color32 = Color32::from_rgb(52, 48, 58);
 const ACCENT: Color32 = Color32::from_rgb(139, 92, 246);
 const ACCENT_HOVER: Color32 = Color32::from_rgb(157, 116, 248);
 const ACCENT_DEEP: Color32 = Color32::from_rgb(109, 40, 217);
 const ICON_TOP: Color32 = Color32::from_rgb(167, 139, 250);
-const TEXT: Color32 = Color32::from_rgb(236, 233, 245);
-const TEXT_MUTED: Color32 = Color32::from_rgb(150, 144, 166);
+const TEXT: Color32 = Color32::from_rgb(237, 234, 242);
+const TEXT_MUTED: Color32 = Color32::from_rgb(143, 137, 154);
 const OK: Color32 = Color32::from_rgb(74, 222, 128);
 const CLOSE_HOVER: Color32 = Color32::from_rgb(229, 72, 77);
+// The mock capture in the drawing preview.
+const MOCK_INK: Color32 = Color32::from_rgb(48, 44, 54);
+const MOCK_FAINT: Color32 = Color32::from_rgb(39, 36, 44);
 
 // Layout, in points.
 const TITLE_HEIGHT: f32 = 44.0;
 const TITLE_BUTTON: f32 = 46.0;
-const SIDEBAR_WIDTH: f32 = 208.0;
-const SIDEBAR_ITEM: f32 = 40.0;
-const SIDEBAR_GAP: f32 = 4.0;
-const SIDEBAR_PADDING: f32 = 12.0;
-const CONTENT_PADDING: f32 = 36.0;
-const CONTENT_TOP: f32 = TITLE_HEIGHT + 108.0;
-const ROW_HEIGHT: f32 = 72.0;
-const ROW_PADDING: f32 = 20.0;
-const TEXT_GAP: f32 = 20.0;
-const CARD_RADIUS: u8 = 12;
+const SIDEBAR_WIDTH: f32 = 196.0;
+const SIDEBAR_LEFT: f32 = 30.0;
+const SIDEBAR_ITEM: f32 = 34.0;
+const SIDEBAR_GAP: f32 = 6.0;
+const CONTENT_LEFT: f32 = SIDEBAR_WIDTH + 28.0;
+const CONTENT_RIGHT: f32 = 44.0;
+const CONTENT_TOP: f32 = TITLE_HEIGHT + 92.0;
+const ROW_HEIGHT: f32 = 68.0;
+const PREVIEW_HEIGHT: f32 = 150.0;
+const TEXT_GAP: f32 = 24.0;
+const CORNER_ARM: f32 = 7.0;
 
 // Animation, in seconds.
-const PILL_TIME: f32 = 0.26;
-const CONTENT_TIME: f32 = 0.24;
+const MARK_TIME: f32 = 0.28;
+const CONTENT_TIME: f32 = 0.22;
 const HOVER_TIME: f32 = 0.12;
 const SWITCH_TIME: f32 = 0.18;
 const CHOICE_TIME: f32 = 0.22;
+
+const AUTHOR: &str = env!("CARGO_PKG_AUTHORS");
+const AUTHOR_PROFILE: &str = "https://github.com/eduardoschelive";
+const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
 
 /// The parts of the settings screen, in sidebar order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -81,16 +89,6 @@ impl Section {
             Self::Drawing => "Drawing",
             Self::Saving => "Saving",
             Self::About => "About",
-        }
-    }
-
-    fn subtitle(self) -> &'static str {
-        match self {
-            Self::General => "How printaí starts and which key opens it.",
-            Self::Capture => "What you see when you press PrintScreen.",
-            Self::Drawing => "The pen you pick up when a capture opens.",
-            Self::Saving => "Where screenshots go when you save them.",
-            Self::About => "",
         }
     }
 }
@@ -131,6 +129,8 @@ pub enum SettingsAction {
     Minimize,
     /// The title bar was pressed: let the system move the window.
     DragWindow,
+    /// Open a web page in the browser.
+    OpenLink(&'static str),
 }
 
 /// The on/off settings.
@@ -166,29 +166,39 @@ pub enum Control {
     StartMode(Option<CaptureMode>),
     Colors(Color32),
     Widths(f32),
-    /// A sample arrow in the given style.
+    /// A mock capture with a box and an arrow drawn in the given style; the
+    /// row has no text and the preview takes its whole width.
     Preview(Style),
+    /// A button that opens a web page.
+    Link(&'static str, &'static str),
 }
 
 const START_MODES: [&str; 4] = ["Last used", "Area", "Screen", "All screens"];
-const BUTTON_WIDTH: f32 = 92.0;
+const BUTTON_WIDTH: f32 = 88.0;
 
 impl Control {
-    fn size(&self) -> Vec2 {
+    fn size(&self, row_width: f32) -> Vec2 {
         match self {
-            Self::Switch(..) => vec2(44.0, 24.0),
-            Self::Button(..) => vec2(BUTTON_WIDTH, 32.0),
+            Self::Switch(..) => vec2(40.0, 22.0),
+            Self::Button(..) | Self::Link(..) => vec2(BUTTON_WIDTH, 32.0),
             Self::Buttons(buttons) => vec2(buttons.len() as f32 * BUTTON_WIDTH, 32.0),
             Self::Status(_) => vec2(140.0, 24.0),
-            Self::StartMode(_) => vec2(START_MODES.len() as f32 * 86.0, 34.0),
+            Self::StartMode(_) => vec2(START_MODES.len() as f32 * 84.0, 34.0),
             Self::Colors(_) => vec2(PALETTE.len() as f32 * 30.0, 30.0),
             Self::Widths(_) => vec2(WIDTHS.len() as f32 * 48.0, 32.0),
-            Self::Preview(_) => vec2(180.0, 44.0),
+            Self::Preview(_) => vec2(row_width, PREVIEW_HEIGHT - 20.0),
+        }
+    }
+
+    fn row_height(&self) -> f32 {
+        match self {
+            Self::Preview(_) => PREVIEW_HEIGHT,
+            _ => ROW_HEIGHT,
         }
     }
 }
 
-/// One line of a section: what it is, a sentence about it, and its control.
+/// One line of a section: what it is, a few words about it, and its control.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Row {
     pub title: &'static str,
@@ -210,19 +220,19 @@ pub fn rows(section: Section, model: &SettingsModel) -> Vec<Row> {
         Section::General => vec![
             row(
                 "Start with Windows",
-                "Wait in the tray from the moment you sign in.",
+                "Be in the tray as soon as you sign in.",
                 Control::Switch(Switch::Autostart, model.autostart),
             ),
             if model.snipping_conflict {
                 row(
                     "PrintScreen key",
-                    "Snipping Tool opens on PrintScreen too. Turn that off so only printaí does.",
+                    "Snipping Tool opens on it too.",
                     Control::Button("Fix it", SettingsAction::FixSnipping),
                 )
             } else {
                 row(
                     "PrintScreen key",
-                    "PrintScreen opens printaí and nothing else.",
+                    "Only printaí opens on it.",
                     Control::Status("No conflict"),
                 )
             },
@@ -234,32 +244,24 @@ pub fn rows(section: Section, model: &SettingsModel) -> Vec<Row> {
                 Control::StartMode(model.start_mode),
             ),
             row(
-                "Show hints",
-                "Short tips at the bottom of the screen while you capture.",
+                "Hints",
+                "Tips along the bottom while you capture.",
                 Control::Switch(Switch::ShowHints, model.show_hints),
             ),
         ],
         Section::Drawing => vec![
-            row(
-                "Color",
-                "The color new drawings start with.",
-                Control::Colors(model.style.color),
-            ),
-            row(
-                "Width",
-                "How thick lines and arrows are.",
-                Control::Widths(model.style.width),
-            ),
+            row("Color", "", Control::Colors(model.style.color)),
+            row("Width", "", Control::Widths(model.style.width)),
             row(
                 "Remember last used",
-                "Start with the color and width from your last capture.",
+                "Start where your last capture left off.",
                 Control::Switch(Switch::RememberStyle, model.remember_style),
             ),
-            row("Preview", "", Control::Preview(model.style)),
+            row("", "", Control::Preview(model.style)),
         ],
         Section::Saving => vec![
             row(
-                "Save folder",
+                "Folder",
                 model.save_dir.clone(),
                 Control::Buttons(vec![
                     ("Choose…", Some(SettingsAction::ChooseSaveFolder)),
@@ -272,11 +274,18 @@ pub fn rows(section: Section, model: &SettingsModel) -> Vec<Row> {
             ),
             row(
                 "Copy when saving",
-                "The save button also puts the image on the clipboard.",
+                "Save also puts the image on the clipboard.",
                 Control::Switch(Switch::CopyOnSave, model.copy_on_save),
             ),
         ],
-        Section::About => Vec::new(),
+        Section::About => vec![
+            row("Made by", AUTHOR, Control::Link("GitHub", AUTHOR_PROFILE)),
+            row(
+                "Source code",
+                REPOSITORY.trim_start_matches("https://"),
+                Control::Link("Open", REPOSITORY),
+            ),
+        ],
     }
 }
 
@@ -287,33 +296,19 @@ pub struct RowLayout {
     pub control: Rect,
 }
 
-fn content(screen: Rect) -> Rect {
-    Rect::from_min_max(
-        pos2(screen.left() + SIDEBAR_WIDTH + CONTENT_PADDING, CONTENT_TOP),
-        pos2(
-            screen.right() - CONTENT_PADDING,
-            screen.bottom() - CONTENT_PADDING,
-        ),
-    )
-}
-
-/// Rows stacked in one card under the section heading; controls on the right,
-/// centered vertically.
+/// Rows stacked under the section heading, controls on the right, centered
+/// vertically.
 pub fn layout(screen: Rect, rows: &[Row]) -> Vec<RowLayout> {
-    let area = content(screen);
+    let (left, right) = (screen.left() + CONTENT_LEFT, screen.right() - CONTENT_RIGHT);
+    let mut top = screen.top() + CONTENT_TOP;
     rows.iter()
-        .enumerate()
-        .map(|(i, row)| {
-            let rect = Rect::from_min_size(
-                pos2(area.left(), area.top() + i as f32 * ROW_HEIGHT),
-                vec2(area.width(), ROW_HEIGHT),
-            );
-            let size = row.control.size();
+        .map(|row| {
+            let height = row.control.row_height();
+            let rect = Rect::from_min_max(pos2(left, top), pos2(right, top + height));
+            top += height;
+            let size = row.control.size(rect.width());
             let control = Rect::from_min_size(
-                pos2(
-                    rect.right() - ROW_PADDING - size.x,
-                    rect.center().y - size.y / 2.0,
-                ),
+                pos2(rect.right() - size.x, rect.center().y - size.y / 2.0),
                 size,
             );
             RowLayout { rect, control }
@@ -337,13 +332,14 @@ pub fn segments(rect: Rect, n: usize) -> Vec<Rect> {
 /// The sidebar's items, indexed by `Section as usize`.
 pub fn sidebar(screen: Rect) -> [(Section, Rect); 5] {
     Section::ALL.map(|section| {
-        let top = screen.top() + TITLE_HEIGHT + 16.0;
+        // The first label sits level with the section heading.
+        let top = screen.top() + TITLE_HEIGHT + 28.0;
         let rect = Rect::from_min_size(
             pos2(
-                screen.left() + SIDEBAR_PADDING,
+                screen.left() + SIDEBAR_LEFT - 12.0,
                 top + section as usize as f32 * (SIDEBAR_ITEM + SIDEBAR_GAP),
             ),
-            vec2(SIDEBAR_WIDTH - 2.0 * SIDEBAR_PADDING, SIDEBAR_ITEM),
+            vec2(SIDEBAR_WIDTH - SIDEBAR_LEFT, SIDEBAR_ITEM),
         );
         (section, rect)
     })
@@ -380,8 +376,9 @@ pub fn title_bar(screen: Rect) -> TitleBar {
 #[derive(Debug, Clone)]
 pub struct SettingsState {
     section: Section,
-    /// The sidebar highlight, as a (fractional) section index.
-    pill: Tween<f32>,
+    /// The capture corners around the open section, as a (fractional)
+    /// section index.
+    mark: Tween<f32>,
     /// When the shown section last changed, for its fade-in.
     shown_at: Option<f64>,
 }
@@ -390,7 +387,7 @@ impl Default for SettingsState {
     fn default() -> Self {
         Self {
             section: Section::General,
-            pill: Tween::new(0.0).with_easing(ease_in_out_cubic),
+            mark: Tween::new(0.0).with_easing(ease_in_out_cubic),
             shown_at: None,
         }
     }
@@ -404,10 +401,14 @@ impl SettingsState {
     fn open(&mut self, section: Section, now: f64) {
         if section != self.section {
             self.section = section;
-            self.pill.set(section as usize as f32, now, PILL_TIME);
+            self.mark.set(section as usize as f32, now, MARK_TIME);
             self.shown_at = Some(now);
         }
     }
+}
+
+fn heading_font() -> FontId {
+    FontId::new(28.0, FontFamily::Name(TEXT_FAMILY.into()))
 }
 
 /// Draws the settings screen for one frame and returns what the user did.
@@ -422,56 +423,63 @@ pub fn settings_ui(
     let mut actions = Vec::new();
 
     painter.rect_filled(screen, 0.0, BACKGROUND);
-    paint_sidebar_background(&painter, screen);
     title_bar_ui(ui, &painter, screen, &mut actions);
     sidebar_ui(ui, &painter, screen, state, now);
 
     let fade = state
         .shown_at
         .map_or(1.0, |at| progress(at, now, CONTENT_TIME));
-    let mut content_painter = painter.clone();
-    content_painter.multiply_opacity(fade);
-    let shift = vec2(0.0, (1.0 - fade) * 10.0);
-    section_heading(&content_painter, screen, state.section, shift);
+    let mut content = painter.clone();
+    content.multiply_opacity(fade);
+    let shift = vec2(0.0, (1.0 - fade) * 8.0);
     if state.section == Section::About {
-        paint_about(&content_painter, screen, model, shift);
+        about_heading(&content, screen, model, shift);
     } else {
-        let rows = rows(state.section, model);
-        let layouts = layout(screen, &rows);
-        paint_card(&content_painter, &layouts, shift);
-        for (i, (row, at)) in rows.iter().zip(&layouts).enumerate() {
-            let id = Id::unique(("settings", state.section as usize, i));
-            paint_row_text(&content_painter, row, at, shift);
-            if let Some(action) = control_ui(
-                ui,
-                &content_painter,
-                id,
-                &row.control,
-                at.control,
-                shift,
-                now,
-            ) {
-                actions.push(action);
-            }
-        }
+        content.text(
+            pos2(
+                screen.left() + CONTENT_LEFT,
+                screen.top() + TITLE_HEIGHT + 30.0,
+            ) + shift,
+            Align2::LEFT_TOP,
+            state.section.label(),
+            heading_font(),
+            TEXT,
+        );
     }
 
-    if fade < 1.0 || state.pill.is_animating(now) {
+    let rows = rows(state.section, model);
+    let layouts = layout(screen, &rows);
+    for (i, (row, at)) in rows.iter().zip(&layouts).enumerate() {
+        if i > 0 {
+            let y = at.rect.top() + shift.y;
+            content.line_segment(
+                [pos2(at.rect.left(), y), pos2(at.rect.right(), y)],
+                Stroke::new(1.0, DIVIDER),
+            );
+        }
+        let id = Id::unique(("settings", state.section as usize, i));
+        paint_row_text(&content, row, at, shift);
+        if let Some(action) = control_ui(ui, &content, id, &row.control, at.control, shift, now) {
+            actions.push(action);
+        }
+    }
+    if state.section == Section::About {
+        content.text(
+            pos2(
+                screen.left() + CONTENT_LEFT,
+                screen.bottom() - CONTENT_RIGHT,
+            ) + shift,
+            Align2::LEFT_BOTTOM,
+            "Text drawings use the Inter typeface, under the SIL Open Font License.",
+            FontId::proportional(12.0),
+            TEXT_MUTED,
+        );
+    }
+
+    if fade < 1.0 || state.mark.is_animating(now) {
         ui.ctx().request_repaint();
     }
     actions
-}
-
-fn paint_sidebar_background(painter: &Painter, screen: Rect) {
-    let rect = Rect::from_min_max(
-        screen.min,
-        pos2(screen.left() + SIDEBAR_WIDTH, screen.bottom()),
-    );
-    painter.rect_filled(rect, 0.0, SIDEBAR);
-    painter.line_segment(
-        [rect.right_top(), rect.right_bottom()],
-        Stroke::new(1.0, BORDER),
-    );
 }
 
 fn clickable(ui: &egui::Ui, id: Id, rect: Rect) -> Response {
@@ -492,21 +500,14 @@ fn title_bar_ui(ui: &egui::Ui, painter: &Painter, screen: Rect, actions: &mut Ve
     }
 
     let icon = Rect::from_center_size(
-        pos2(screen.left() + 26.0, bar.drag.center().y),
-        vec2(18.0, 18.0),
+        pos2(screen.left() + SIDEBAR_LEFT + 7.0, bar.drag.center().y),
+        vec2(14.0, 14.0),
     );
     paint_app_icon(painter, icon);
-    let name = painter.text(
-        pos2(icon.right() + 10.0, icon.center().y),
+    painter.text(
+        pos2(icon.right() + 9.0, icon.center().y),
         Align2::LEFT_CENTER,
         "printaí",
-        FontId::new(14.0, FontFamily::Name(TEXT_FAMILY.into())),
-        TEXT,
-    );
-    painter.text(
-        pos2(name.right() + 8.0, icon.center().y),
-        Align2::LEFT_CENTER,
-        "Settings",
         FontId::proportional(13.0),
         TEXT_MUTED,
     );
@@ -519,7 +520,7 @@ fn title_bar_ui(ui: &egui::Ui, painter: &Painter, screen: Rect, actions: &mut Ve
         let response = ui.interact(rect, id, Sense::click());
         let t = hover(ui, id, &response);
         let is_close = action == SettingsAction::Close;
-        let fill = if is_close { CLOSE_HOVER } else { CONTROL_HOVER };
+        let fill = if is_close { CLOSE_HOVER } else { SURFACE_HOVER };
         painter.rect_filled(rect, 0.0, fill.gamma_multiply(t));
         let glyph = Stroke::new(1.2, lerp_color(TEXT_MUTED, TEXT, t));
         let c = rect.center();
@@ -536,121 +537,112 @@ fn title_bar_ui(ui: &egui::Ui, painter: &Painter, screen: Rect, actions: &mut Ve
     }
 }
 
+/// Plain labels; the open one is white and framed by capture corners that
+/// slide over when another is picked.
 fn sidebar_ui(ui: &egui::Ui, painter: &Painter, screen: Rect, state: &mut SettingsState, now: f64) {
+    let font = FontId::proportional(15.0);
     let items = sidebar(screen);
-    let at = state.pill.value(now);
-    let below = (at.floor() as usize).min(items.len() - 1);
-    let above = (below + 1).min(items.len() - 1);
-    let pill = Rect::from_min_max(
-        items[below].1.min.lerp(items[above].1.min, at.fract()),
-        items[below].1.max.lerp(items[above].1.max, at.fract()),
+    // The frame around each label's text, for the corners to sit on.
+    let frames = items.map(|(section, rect)| {
+        let width = painter
+            .layout_no_wrap(section.label().to_owned(), font.clone(), TEXT)
+            .size()
+            .x;
+        Rect::from_min_max(
+            pos2(screen.left() + SIDEBAR_LEFT - 10.0, rect.top()),
+            pos2(screen.left() + SIDEBAR_LEFT + width + 10.0, rect.bottom()),
+        )
+    });
+    let at = state.mark.value(now);
+    let below = (at.floor() as usize).min(frames.len() - 1);
+    let above = (below + 1).min(frames.len() - 1);
+    let mark = Rect::from_min_max(
+        frames[below].min.lerp(frames[above].min, at.fract()),
+        frames[below].max.lerp(frames[above].max, at.fract()),
     );
-    painter.rect_filled(pill, 10.0, ACCENT.gamma_multiply(0.18));
-    let bar = Rect::from_center_size(pos2(pill.left() + 1.5, pill.center().y), vec2(3.0, 18.0));
-    painter.rect_filled(bar, 1.5, ACCENT);
+    paint_corners(painter, mark, CORNER_ARM, Stroke::new(1.5, ACCENT_HOVER));
 
     for (section, rect) in items {
         let id = Id::unique(("settings-section", section as usize));
         let response = clickable(ui, id, rect);
         let t = hover(ui, id, &response);
-        let active = section == state.section;
-        if !active {
-            painter.rect_filled(rect, 10.0, CONTROL.gamma_multiply(0.6 * t));
-        }
-        let color = if active {
-            TEXT
-        } else {
-            lerp_color(TEXT_MUTED, TEXT, t)
-        };
-        let icon =
-            Rect::from_center_size(pos2(rect.left() + 24.0, rect.center().y), vec2(16.0, 16.0));
-        let icon_color = if active { ACCENT_HOVER } else { color };
-        paint_section_icon(painter, section, icon, icon_color);
+        let nearness = 1.0 - (at - section as usize as f32).abs().min(1.0);
+        let color = lerp_color(lerp_color(TEXT_MUTED, TEXT, t * 0.6), TEXT, nearness);
         painter.text(
-            pos2(rect.left() + 44.0, rect.center().y),
+            pos2(screen.left() + SIDEBAR_LEFT, rect.center().y),
             Align2::LEFT_CENTER,
             section.label(),
-            FontId::proportional(14.0),
+            font.clone(),
             color,
         );
         if response.clicked() {
             state.open(section, now);
         }
     }
-
-    painter.text(
-        pos2(screen.left() + SIDEBAR_WIDTH / 2.0, screen.bottom() - 20.0),
-        Align2::CENTER_CENTER,
-        "Changes apply right away",
-        FontId::proportional(11.5),
-        TEXT_MUTED.gamma_multiply(0.7),
-    );
 }
 
-fn section_heading(painter: &Painter, screen: Rect, section: Section, shift: Vec2) {
-    if section == Section::About {
-        return;
+/// The four L-shaped corners of a selection frame.
+fn paint_corners(painter: &Painter, rect: Rect, arm: f32, stroke: Stroke) {
+    for (corner, dx, dy) in [
+        (rect.left_top(), 1.0, 1.0),
+        (rect.right_top(), -1.0, 1.0),
+        (rect.right_bottom(), -1.0, -1.0),
+        (rect.left_bottom(), 1.0, -1.0),
+    ] {
+        painter.add(Shape::line(
+            vec![
+                corner + vec2(dx * arm, 0.0),
+                corner,
+                corner + vec2(0.0, dy * arm),
+            ],
+            stroke,
+        ));
     }
-    let left = screen.left() + SIDEBAR_WIDTH + CONTENT_PADDING;
-    painter.text(
-        pos2(left, TITLE_HEIGHT + 30.0) + shift,
+}
+
+fn about_heading(painter: &Painter, screen: Rect, model: &SettingsModel, shift: Vec2) {
+    let icon = Rect::from_min_size(
+        pos2(
+            screen.left() + CONTENT_LEFT,
+            screen.top() + TITLE_HEIGHT + 26.0,
+        ) + shift,
+        vec2(44.0, 44.0),
+    );
+    paint_app_icon(painter, icon);
+    let name = painter.text(
+        pos2(icon.right() + 14.0, icon.top() - 2.0),
         Align2::LEFT_TOP,
-        section.label(),
-        FontId::new(26.0, FontFamily::Name(TEXT_FAMILY.into())),
+        "printaí",
+        heading_font(),
         TEXT,
     );
     painter.text(
-        pos2(left, TITLE_HEIGHT + 68.0) + shift,
-        Align2::LEFT_TOP,
-        section.subtitle(),
-        FontId::proportional(13.5),
+        pos2(name.right() + 10.0, name.bottom() - 6.0),
+        Align2::LEFT_BOTTOM,
+        format!("Version {}", model.version),
+        FontId::proportional(12.5),
         TEXT_MUTED,
     );
 }
 
-fn paint_card(painter: &Painter, layouts: &[RowLayout], shift: Vec2) {
-    let (Some(first), Some(last)) = (layouts.first(), layouts.last()) else {
-        return;
-    };
-    let card = first.rect.union(last.rect).translate(shift);
-    painter.rect(
-        card,
-        CARD_RADIUS,
-        CARD,
-        Stroke::new(1.0, BORDER),
-        StrokeKind::Inside,
-    );
-    for at in &layouts[1..] {
-        let y = at.rect.top() + shift.y;
-        painter.line_segment(
-            [
-                pos2(at.rect.left() + ROW_PADDING, y),
-                pos2(at.rect.right() - ROW_PADDING, y),
-            ],
-            Stroke::new(1.0, BORDER),
-        );
-    }
-}
-
 fn paint_row_text(painter: &Painter, row: &Row, at: &RowLayout, shift: Vec2) {
-    let left = at.rect.left() + ROW_PADDING;
+    if row.title.is_empty() {
+        return;
+    }
+    let left = at.rect.left();
     let width = (at.control.left() - TEXT_GAP - left).max(40.0);
     let title = painter.layout_no_wrap(row.title.to_owned(), FontId::proportional(14.5), TEXT);
+    let small = FontId::proportional(12.5);
     let description = if row.description.is_empty() {
         None
     } else if matches!(row.control, Control::Buttons(_)) {
         // A path: keep its end, where the folder's own name is.
-        let text = elide_start(painter, &row.description, FontId::proportional(12.5), width);
-        Some(painter.layout_no_wrap(text, FontId::proportional(12.5), TEXT_MUTED))
+        let text = elide_start(painter, &row.description, small.clone(), width);
+        Some(painter.layout_no_wrap(text, small, TEXT_MUTED))
     } else {
-        Some(painter.layout(
-            row.description.clone(),
-            FontId::proportional(12.5),
-            TEXT_MUTED,
-            width,
-        ))
+        Some(painter.layout(row.description.clone(), small, TEXT_MUTED, width))
     };
-    let gap = 4.0;
+    let gap = 3.0;
     let height = title.size().y + description.as_ref().map_or(0.0, |d| gap + d.size().y);
     let top = at.rect.center().y - height / 2.0 + shift.y;
     let title_height = title.size().y;
@@ -683,6 +675,23 @@ fn elide_start(painter: &Painter, text: &str, font: FontId, width: f32) -> Strin
         .unwrap_or_else(|| "…".to_owned())
 }
 
+/// A flat button: `fill` at rest, lighter on hover.
+fn paint_button(painter: &Painter, rect: Rect, label: &str, fill: Color32, hover: f32) {
+    let lighter = if fill == ACCENT {
+        ACCENT_HOVER
+    } else {
+        SURFACE_HOVER
+    };
+    painter.rect_filled(rect, 8.0, lerp_color(fill, lighter, hover));
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(13.5),
+        TEXT,
+    );
+}
+
 /// Draws one control and handles its clicks; `rect` is where it is hit, the
 /// drawing is moved by `shift` while the section fades in.
 fn control_ui(
@@ -704,31 +713,49 @@ fn control_ui(
                 SWITCH_TIME,
             ));
             let h = hover(ui, id, &response);
-            let off = lerp_color(TRACK_OFF, CONTROL_HOVER.gamma_multiply(1.4), h * 0.5);
+            let off = lerp_color(TRACK_OFF, SURFACE_HOVER.gamma_multiply(1.5), h * 0.6);
             let on_color = lerp_color(ACCENT, ACCENT_HOVER, h);
             painter.rect_filled(drawn, drawn.height() / 2.0, lerp_color(off, on_color, t));
             let r = drawn.height() / 2.0 - 3.0;
             let x = lerp((drawn.left() + 3.0 + r)..=(drawn.right() - 3.0 - r), t);
-            painter.circle_filled(
-                pos2(x, drawn.center().y + 0.5),
-                r,
-                Color32::from_black_alpha(50),
-            );
             painter.circle_filled(pos2(x, drawn.center().y), r, Color32::WHITE);
             response.clicked().then(|| kind.action(!on))
         }
         Control::Button(label, action) => {
             let response = clickable(ui, id, rect);
             let t = hover(ui, id, &response);
-            painter.rect_filled(drawn, 8.0, lerp_color(ACCENT, ACCENT_HOVER, t));
-            painter.text(
-                drawn.center(),
-                Align2::CENTER_CENTER,
-                *label,
-                FontId::proportional(13.5),
-                Color32::WHITE,
-            );
+            paint_button(painter, drawn, label, ACCENT, t);
             response.clicked().then(|| action.clone())
+        }
+        Control::Link(label, url) => {
+            let response = clickable(ui, id, rect);
+            let t = hover(ui, id, &response);
+            painter.rect_filled(drawn, 8.0, lerp_color(SURFACE, SURFACE_HOVER, t));
+            let text =
+                painter.layout_no_wrap((*label).to_owned(), FontId::proportional(13.5), TEXT);
+            let arrow = 6.0;
+            let width = text.size().x + 7.0 + arrow;
+            let text_pos = pos2(
+                drawn.center().x - width / 2.0,
+                drawn.center().y - text.size().y / 2.0,
+            );
+            let corner = pos2(
+                text_pos.x + text.size().x + 7.0 + arrow,
+                drawn.center().y - arrow / 2.0,
+            );
+            painter.galley(text_pos, text, TEXT);
+            // An "opens elsewhere" arrow, up and to the right.
+            let stroke = Stroke::new(1.3, lerp_color(TEXT_MUTED, TEXT, t));
+            painter.line_segment([corner + vec2(-arrow, arrow), corner], stroke);
+            painter.add(Shape::line(
+                vec![
+                    corner - vec2(arrow * 0.7, 0.0),
+                    corner,
+                    corner + vec2(0.0, arrow * 0.7),
+                ],
+                stroke,
+            ));
+            response.clicked().then_some(SettingsAction::OpenLink(url))
         }
         Control::Buttons(buttons) => {
             let mut clicked = None;
@@ -740,33 +767,20 @@ fn control_ui(
                 let button = cell.shrink2(vec2(3.0, 0.0));
                 let drawn = button.translate(shift);
                 let Some(action) = action else {
-                    painter.rect_filled(drawn, 8.0, CONTROL.gamma_multiply(0.5));
+                    painter.rect_filled(drawn, 8.0, SURFACE.gamma_multiply(0.5));
                     painter.text(
                         drawn.center(),
                         Align2::CENTER_CENTER,
                         *label,
                         FontId::proportional(13.5),
-                        TEXT_MUTED.gamma_multiply(0.5),
+                        TEXT_MUTED.gamma_multiply(0.45),
                     );
                     continue;
                 };
                 let id = id.with(i);
                 let response = clickable(ui, id, button);
                 let t = hover(ui, id, &response);
-                painter.rect(
-                    drawn,
-                    8.0,
-                    lerp_color(CONTROL, CONTROL_HOVER, t),
-                    Stroke::new(1.0, BORDER),
-                    StrokeKind::Inside,
-                );
-                painter.text(
-                    drawn.center(),
-                    Align2::CENTER_CENTER,
-                    *label,
-                    FontId::proportional(13.5),
-                    TEXT,
-                );
+                paint_button(painter, drawn, label, SURFACE, t);
                 if response.clicked() {
                     clicked = Some(action.clone());
                 }
@@ -781,9 +795,7 @@ fn control_ui(
                 FontId::proportional(13.5),
                 TEXT_MUTED,
             );
-            let dot = pos2(label.left() - 10.0, drawn.center().y);
-            painter.circle_filled(dot, 6.0, OK.gamma_multiply(0.2));
-            painter.circle_filled(dot, 3.5, OK);
+            painter.circle_filled(pos2(label.left() - 10.0, drawn.center().y), 3.5, OK);
             None
         }
         Control::StartMode(mode) => {
@@ -792,24 +804,19 @@ fn control_ui(
                 Some(mode) => 1 + CaptureMode::ALL.iter().position(|m| m == mode).unwrap_or(0),
             };
             let cells = segments(rect, START_MODES.len());
-            painter.rect(
-                drawn,
-                10.0,
-                BACKGROUND,
-                Stroke::new(1.0, BORDER),
-                StrokeKind::Inside,
-            );
+            painter.rect_filled(drawn, 9.0, SURFACE);
             let at = tween(ui, id.with("pill"), selected as f32, now, CHOICE_TIME);
+            let last = cells.len() - 1;
             let pill = Rect::from_min_size(
                 pos2(
-                    lerp(cells[0].left()..=cells[cells.len() - 1].left(), at / 3.0),
+                    lerp(cells[0].left()..=cells[last].left(), at / last as f32),
                     rect.top(),
                 ),
                 cells[0].size(),
             )
             .shrink(3.0)
             .translate(shift);
-            painter.rect_filled(pill, 7.0, ACCENT);
+            painter.rect_filled(pill, 6.0, ACCENT);
             let mut clicked = None;
             for (i, (label, cell)) in START_MODES.iter().zip(&cells).enumerate() {
                 let id = id.with(i);
@@ -848,9 +855,12 @@ fn control_ui(
                 );
                 let c = cell.center() + shift;
                 if chosen > 0.0 {
-                    painter.circle_stroke(c, 12.5, Stroke::new(2.0, color.gamma_multiply(chosen)));
+                    painter.circle_stroke(c, 12.5, Stroke::new(1.5, TEXT.gamma_multiply(chosen)));
                 }
-                painter.circle_filled(c, 8.5 + 1.5 * t - 1.5 * chosen, *color);
+                let r = 8.5 + 1.0 * t - 1.0 * chosen;
+                painter.circle_filled(c, r, *color);
+                // A faint rim, so dark swatches don't vanish into the ground.
+                painter.circle_stroke(c, r, Stroke::new(1.0, Color32::from_white_alpha(28)));
                 if response.clicked() {
                     clicked = Some(SettingsAction::SetColor(*color));
                 }
@@ -871,24 +881,13 @@ fn control_ui(
                     CHOICE_TIME,
                 );
                 let drawn = button.translate(shift);
-                let fill = lerp_color(
-                    lerp_color(CONTROL, CONTROL_HOVER, t),
-                    ACCENT.gamma_multiply(0.22),
-                    chosen,
-                );
-                let border = lerp_color(BORDER, ACCENT, chosen);
-                painter.rect(
-                    drawn,
-                    8.0,
-                    fill,
-                    Stroke::new(1.0, border),
-                    StrokeKind::Inside,
-                );
-                let half = 10.0;
+                let rest = lerp_color(SURFACE, SURFACE_HOVER, t);
+                painter.rect_filled(drawn, 8.0, lerp_color(rest, ACCENT, chosen));
                 let stroke = Stroke::new(
                     (width / ppp).max(1.0),
-                    lerp_color(TEXT_MUTED, TEXT, chosen.max(t)),
+                    lerp_color(TEXT_MUTED, Color32::WHITE, chosen.max(t)),
                 );
+                let half = 10.0;
                 painter.line_segment(
                     [
                         drawn.center() - vec2(half, 0.0),
@@ -924,18 +923,64 @@ fn tween(ui: &egui::Ui, id: Id, target: f32, now: f64, duration: f32) -> f32 {
     value
 }
 
-/// A gently curved sample arrow, drawn the way the overlay draws drawings.
+/// A made-up capture (a heading, lines of text, a picture), framed like a
+/// selection, with a box around its heading and an arrow pointing at it,
+/// drawn the way the overlay draws drawings.
 fn paint_preview(painter: &Painter, ppp: f32, rect: Rect, style: Style) {
-    // The annotation lives in physical pixels; build it there, draw in points.
+    painter.rect_filled(rect, 10.0, SURFACE);
+    let inner = rect.shrink2(vec2(28.0, 24.0));
+
+    let heading = Rect::from_min_size(inner.min + vec2(0.0, 4.0), vec2(inner.width() * 0.34, 12.0));
+    painter.rect_filled(heading, 3.0, MOCK_INK);
+    for (i, share) in [0.52, 0.46, 0.5, 0.3].iter().enumerate() {
+        let line = Rect::from_min_size(
+            pos2(inner.left(), heading.bottom() + 16.0 + i as f32 * 15.0),
+            vec2(inner.width() * share, 7.0),
+        );
+        painter.rect_filled(line, 3.0, MOCK_FAINT);
+    }
+    let picture = Rect::from_min_max(
+        pos2(inner.left() + inner.width() * 0.62, inner.top()),
+        inner.right_bottom(),
+    );
+    painter.rect_filled(picture, 6.0, MOCK_FAINT);
+    painter.add(Shape::convex_polygon(
+        vec![
+            picture.left_bottom() + vec2(10.0, -10.0),
+            picture.center_bottom() + vec2(-6.0, -40.0),
+            picture.center_bottom() + vec2(18.0, -10.0),
+        ],
+        MOCK_INK,
+        Stroke::NONE,
+    ));
+    painter.circle_filled(picture.right_top() + vec2(-24.0, 22.0), 8.0, MOCK_INK);
+    paint_corners(
+        painter,
+        rect.shrink(8.0),
+        12.0,
+        Stroke::new(1.5, TEXT.gamma_multiply(0.35)),
+    );
+
+    // The drawings live in physical pixels; build them there, draw in points.
+    let width = style.width / ppp;
+    let stroke = Stroke::new(width, style.color);
+    painter.rect_stroke(
+        heading.expand2(vec2(8.0, 7.0)),
+        2.0,
+        stroke,
+        egui::StrokeKind::Middle,
+    );
     let to_px = |p: Pos2| pos2(p.x * ppp, p.y * ppp);
     let to_pt = |p: Pos2| pos2(p.x / ppp, p.y / ppp);
-    let tail = rect.left_bottom() + vec2(8.0, -8.0);
-    let tip = rect.right_top() + vec2(-8.0, 10.0);
+    let tip = heading.right_center() + vec2(16.0, 2.0);
+    let tail = pos2(picture.left() - 22.0, inner.bottom() - 4.0);
     let mut arrow = Annotation::new(Drawn::Arrow(to_px(tail), to_px(tip)), style);
-    arrow.bend = Some(to_px(pos2(lerp(tail.x..=tip.x, 0.55), rect.bottom() - 4.0)));
-    let width = style.width / ppp;
+    arrow.bend = Some(to_px(pos2(
+        lerp(tip.x..=tail.x, 0.15),
+        lerp(tip.y..=tail.y, 0.8),
+    )));
     let shaft: Vec<Pos2> = arrow.shaft().into_iter().map(to_pt).collect();
-    painter.add(Shape::line(shaft, Stroke::new(width, style.color)));
+    painter.add(Shape::line(shaft, stroke));
     if let Some(head) = arrow.head() {
         painter.add(Shape::convex_polygon(
             head.map(to_pt).to_vec(),
@@ -943,53 +988,6 @@ fn paint_preview(painter: &Painter, ppp: f32, rect: Rect, style: Style) {
             Stroke::new(width * 0.5, style.color),
         ));
     }
-}
-
-fn paint_about(painter: &Painter, screen: Rect, model: &SettingsModel, shift: Vec2) {
-    let area = Rect::from_min_max(
-        pos2(screen.left() + SIDEBAR_WIDTH, screen.top() + TITLE_HEIGHT),
-        screen.max,
-    );
-    let center = area.center() + shift - vec2(0.0, 40.0);
-    let icon = Rect::from_center_size(center - vec2(0.0, 60.0), vec2(96.0, 96.0));
-    painter.circle_filled(icon.center(), 90.0, ACCENT.gamma_multiply(0.05));
-    painter.circle_filled(icon.center(), 66.0, ACCENT.gamma_multiply(0.06));
-    paint_app_icon(painter, icon);
-    painter.text(
-        center + vec2(0.0, 22.0),
-        Align2::CENTER_TOP,
-        "printaí",
-        FontId::new(32.0, FontFamily::Name(TEXT_FAMILY.into())),
-        TEXT,
-    );
-    let version = painter.layout_no_wrap(
-        format!("Version {}", model.version),
-        FontId::proportional(12.5),
-        TEXT,
-    );
-    let chip = Rect::from_center_size(center + vec2(0.0, 82.0), version.size() + vec2(22.0, 10.0));
-    painter.rect(
-        chip,
-        chip.height() / 2.0,
-        ACCENT.gamma_multiply(0.16),
-        Stroke::new(1.0, ACCENT.gamma_multiply(0.5)),
-        StrokeKind::Inside,
-    );
-    painter.galley(chip.center() - version.size() / 2.0, version, TEXT);
-    painter.text(
-        center + vec2(0.0, 112.0),
-        Align2::CENTER_TOP,
-        "Press PrintScreen, pick an area, draw on it, copy or save.",
-        FontId::proportional(13.5),
-        TEXT_MUTED,
-    );
-    painter.text(
-        pos2(area.center().x, area.bottom() - 24.0) + shift,
-        Align2::CENTER_CENTER,
-        "Text drawings use Inter by Rasmus Andersson, under the SIL Open Font License.",
-        FontId::proportional(11.5),
-        TEXT_MUTED.gamma_multiply(0.8),
-    );
 }
 
 /// The app icon, drawn: a purple tile with white capture corners and a spark.
@@ -1056,78 +1054,6 @@ fn paint_app_icon(painter: &Painter, rect: Rect) {
         ));
     } else {
         painter.circle_filled(rect.center(), s * 0.07, Color32::WHITE);
-    }
-}
-
-/// 16-point line icons: sliders, capture corners, a pencil, a folder, an "i".
-fn paint_section_icon(painter: &Painter, section: Section, r: Rect, color: Color32) {
-    let stroke = Stroke::new(1.5, color);
-    let c = r.center();
-    match section {
-        Section::General => {
-            for (y, knob) in [(-4.5, 3.0), (0.0, -3.0), (4.5, 1.0)] {
-                painter.line_segment([c + vec2(-7.0, y), c + vec2(7.0, y)], stroke);
-                painter.circle_filled(c + vec2(knob, y), 2.6, SIDEBAR);
-                painter.circle_stroke(c + vec2(knob, y), 2.2, stroke);
-            }
-        }
-        Section::Capture => {
-            let b = r.shrink(1.0);
-            let arm = 4.5;
-            for (corner, dx, dy) in [
-                (b.left_top(), 1.0, 1.0),
-                (b.right_top(), -1.0, 1.0),
-                (b.right_bottom(), -1.0, -1.0),
-                (b.left_bottom(), 1.0, -1.0),
-            ] {
-                painter.add(Shape::line(
-                    vec![
-                        corner + vec2(dx * arm, 0.0),
-                        corner,
-                        corner + vec2(0.0, dy * arm),
-                    ],
-                    stroke,
-                ));
-            }
-            painter.circle_filled(c, 1.8, color);
-        }
-        Section::Drawing => {
-            let along = vec2(1.0, -1.0).normalized();
-            let across = vec2(1.0, 1.0).normalized() * 2.6;
-            let tip = c + vec2(-6.5, 6.5);
-            let neck = tip + along * 4.0;
-            let end = c + vec2(5.5, -5.5);
-            painter.add(Shape::closed_line(
-                vec![
-                    tip,
-                    neck + across,
-                    end + across,
-                    end - across,
-                    neck - across,
-                ],
-                stroke,
-            ));
-            painter.line_segment([neck + across, neck - across], stroke);
-        }
-        Section::Saving => {
-            painter.add(Shape::closed_line(
-                vec![
-                    c + vec2(-7.0, -5.5),
-                    c + vec2(-2.0, -5.5),
-                    c + vec2(0.0, -3.5),
-                    c + vec2(7.0, -3.5),
-                    c + vec2(7.0, 6.0),
-                    c + vec2(-7.0, 6.0),
-                ],
-                stroke,
-            ));
-            painter.line_segment([c + vec2(-7.0, -1.0), c + vec2(7.0, -1.0)], stroke);
-        }
-        Section::About => {
-            painter.circle_stroke(c, 7.0, stroke);
-            painter.circle_filled(c + vec2(0.0, -3.2), 1.1, color);
-            painter.line_segment([c + vec2(0.0, -0.5), c + vec2(0.0, 4.0)], stroke);
-        }
     }
 }
 
@@ -1321,6 +1247,25 @@ mod tests {
             modifiers: Modifiers::NONE,
         };
         assert_eq!(h.frame(vec![press]), vec![SettingsAction::DragWindow]);
+    }
+
+    #[test]
+    fn about_links_to_the_author_and_the_code() {
+        let mut h = Harness::new();
+        h.open(Section::About);
+        let (profile, code) = (h.control(0).center(), h.control(1).center());
+        assert_eq!(
+            h.click(profile),
+            vec![SettingsAction::OpenLink(
+                "https://github.com/eduardoschelive"
+            )]
+        );
+        assert_eq!(
+            h.click(code),
+            vec![SettingsAction::OpenLink(
+                "https://github.com/eduardoschelive/printai"
+            )]
+        );
     }
 
     #[test]

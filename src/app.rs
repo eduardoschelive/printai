@@ -497,12 +497,20 @@ impl App {
             return;
         }
         self.autostart = autostart::is_enabled();
-        match SettingsWindow::new(event_loop, self.font.as_deref()) {
-            Ok(window) => {
-                platform::tweak_settings_window(window.window());
-                self.settings = Some(window);
+        let mut window = match SettingsWindow::new(event_loop, self.font.as_deref()) {
+            Ok(window) => window,
+            Err(e) => {
+                log::error!("opening settings: {e}");
+                return;
             }
-            Err(e) => log::error!("opening settings: {e}"),
+        };
+        platform::tweak_settings_window(window.window());
+        let (model, now) = (self.settings_model(), self.now());
+        let actions = window.show(&model, now);
+        self.settings = Some(window);
+        log::info!("settings opened");
+        for action in actions {
+            self.apply_setting(action);
         }
     }
 
@@ -580,6 +588,7 @@ impl App {
                     platform::open_folder(&dir);
                 }
             }
+            SettingsAction::OpenLink(url) => platform::open_url(url),
             SettingsAction::ResetSaveFolder => config.save_dir = None,
             SettingsAction::SetStartMode(mode) => config.start_mode = mode,
             SettingsAction::SetShowHints(on) => config.show_hints = on,

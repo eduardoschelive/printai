@@ -88,6 +88,6 @@ If PrintScreen does nothing, the log is the first place to look. Only one copy r
 
 ## License
 
-MIT, see [LICENSE](LICENSE).
+Made by [Eduardo Guiraldelli Schelive](https://github.com/eduardoschelive). MIT, see [LICENSE](LICENSE).
 
 Text drawings use [Inter](https://rsms.me/inter/) SemiBold by The Inter Project Authors, under the SIL Open Font License 1.1 (`crates/editor/assets/Inter-LICENSE.txt`).

@@ -449,6 +449,13 @@ pub fn open_folder(dir: &std::path::Path) {
     }
 }
 
+/// Opens a web address in the default browser.
+pub fn open_url(url: &str) {
+    if let Err(e) = std::process::Command::new("explorer").arg(url).spawn() {
+        log::error!("opening {url}: {e}");
+    }
+}
+
 /// Shows the system folder picker; blocks until it closes.
 pub fn pick_folder(start: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
     let mut dialog = rfd::FileDialog::new().set_title("Where to save screenshots");

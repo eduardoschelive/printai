@@ -12,13 +12,11 @@ use winit::window::{Window, WindowId};
 pub struct SettingsWindow {
     gl: GlWindow,
     state: SettingsState,
-    /// Shown after its first frame is painted, so it never flashes empty.
-    shown: bool,
 }
 
 impl SettingsWindow {
-    /// Creates the window, hidden until its first frame; `font` is the UI
-    /// font file, if any.
+    /// Creates the window, hidden until `show`; `font` is the UI font file,
+    /// if any.
     pub fn new(event_loop: &ActiveEventLoop, font: Option<&[u8]>) -> Result<Self, String> {
         let size = LogicalSize::new(f64::from(WINDOW_SIZE[0]), f64::from(WINDOW_SIZE[1]));
         let mut attributes = Window::default_attributes()
@@ -39,12 +37,20 @@ impl SettingsWindow {
             ));
         }
         let gl = GlWindow::new(event_loop, attributes, font, true)?;
-        gl.window().request_redraw();
         Ok(Self {
             gl,
             state: SettingsState::default(),
-            shown: false,
         })
+    }
+
+    /// Paints the first frame, then makes the window visible, so it never
+    /// flashes empty. The frame is painted directly: Windows doesn't send
+    /// paint requests to a hidden window, so waiting for one would wait
+    /// forever.
+    pub fn show(&mut self, model: &SettingsModel, now: f64) -> Vec<SettingsAction> {
+        let actions = self.redraw(model, now);
+        self.gl.window().set_visible(true);
+        actions
     }
 
     pub fn id(&self) -> WindowId {
@@ -98,10 +104,6 @@ impl SettingsWindow {
             .frame(|ui| actions = settings_ui(ui, state, model, now), true)
         {
             return actions;
-        }
-        if !self.shown {
-            self.shown = true;
-            self.gl.window().set_visible(true);
         }
         if self.gl.wants_repaint() {
             self.gl.window().request_redraw();
