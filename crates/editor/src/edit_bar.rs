@@ -119,24 +119,64 @@ pub enum Popover {
     Width,
 }
 
-/// A popover's panel and its items (swatches or widths), in window points.
+/// A popover's panel, its items (swatches or widths), and the button that
+/// opens the detailed editor (color picker or width slider) inside it, in
+/// window points.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PopoverLayout {
     pub panel: Rect,
     pub items: Vec<Rect>,
+    /// The editor button, after the items.
+    pub editor_button: Rect,
+    /// x of the thin line between the items and the editor button.
+    pub divider: f32,
+    /// Where the editor goes, when open: on the side of the items away from
+    /// the bar.
+    pub editor: Option<Rect>,
 }
 
 /// Places a popover centered on its button, below the bar when it fits,
-/// else above; kept on screen.
-pub fn popover_layout(kind: Popover, bar: &EditBar, screen: Rect) -> PopoverLayout {
-    let (count, item, gap, pad) = match kind {
-        Popover::Color => (8, vec2(26.0, 26.0), 6.0, 8.0),
-        Popover::Width => (3, vec2(40.0, 30.0), 6.0, 8.0),
+/// else above; kept on screen. The color popover holds `colors` swatches.
+/// With `editor_open` it is taller and holds the detailed editor too.
+pub fn popover_layout(
+    kind: Popover,
+    colors: usize,
+    bar: &EditBar,
+    screen: Rect,
+    editor_open: bool,
+) -> PopoverLayout {
+    const PAD: f32 = 8.0;
+    const GAP: f32 = 6.0;
+    const DIVIDER: f32 = 14.0;
+    const EDITOR_GAP: f32 = 12.0;
+    // The color picker needs some room, however few the colors.
+    const COLOR_EDITOR_WIDTH: f32 = 220.0;
+    let (count, item, button, editor_height) = match kind {
+        Popover::Color => (
+            colors.max(1),
+            vec2(26.0, 26.0),
+            vec2(26.0, 26.0),
+            crate::picker::COLOR_HEIGHT,
+        ),
+        Popover::Width => (
+            3,
+            vec2(40.0, 30.0),
+            vec2(30.0, 30.0),
+            crate::picker::WIDTH_HEIGHT,
+        ),
     };
-    let size = vec2(
-        count as f32 * item.x + (count - 1) as f32 * gap + 2.0 * pad,
-        item.y + 2.0 * pad,
-    );
+    let row_width = count as f32 * item.x + (count - 1) as f32 * GAP + DIVIDER + button.x;
+    let inner_width = match kind {
+        Popover::Color => row_width.max(COLOR_EDITOR_WIDTH),
+        Popover::Width => row_width,
+    };
+    let row_height = item.y;
+    let extra = if editor_open {
+        EDITOR_GAP + editor_height
+    } else {
+        0.0
+    };
+    let size = vec2(inner_width + 2.0 * PAD, row_height + extra + 2.0 * PAD);
     let anchor = match kind {
         Popover::Color => bar.rect(BarButton::Color),
         Popover::Width => bar.rect(BarButton::Width),
@@ -144,19 +184,56 @@ pub fn popover_layout(kind: Popover, bar: &EditBar, screen: Rect) -> PopoverLayo
     .unwrap_or(bar.panel);
     let left = (anchor.center().x - size.x / 2.0)
         .clamp(screen.min.x, (screen.max.x - size.x).max(screen.min.x));
-    let top = if bar.panel.max.y + 8.0 + size.y <= screen.max.y {
+    // Which side of the bar is chosen for the popover with its editor open,
+    // so opening and closing the editor never moves the items.
+    let full_height = row_height + EDITOR_GAP + editor_height + 2.0 * PAD;
+    let below = bar.panel.max.y + 8.0 + full_height <= screen.max.y;
+    let top = if below {
         bar.panel.max.y + 8.0
     } else {
         (bar.panel.min.y - 8.0 - size.y).max(screen.min.y)
     };
     let panel = Rect::from_min_size(pos2(left, top), size);
+    // The items stay next to the bar; the editor opens on the far side.
+    let row_top = if below {
+        panel.min.y + PAD
+    } else {
+        panel.max.y - PAD - row_height
+    };
+    // The row is centered when the panel is wider than it.
+    let row_left = panel.min.x + PAD + (inner_width - row_width) / 2.0;
     let items = (0..count)
         .map(|i| {
-            let x = panel.min.x + pad + i as f32 * (item.x + gap);
-            Rect::from_min_size(pos2(x, panel.min.y + pad), item)
+            let x = row_left + i as f32 * (item.x + GAP);
+            Rect::from_min_size(pos2(x, row_top), item)
         })
         .collect();
-    PopoverLayout { panel, items }
+    let divider = row_left + count as f32 * item.x + (count - 1) as f32 * GAP + DIVIDER / 2.0;
+    let editor_button = Rect::from_min_size(
+        pos2(
+            row_left + row_width - button.x,
+            row_top + (row_height - button.y) / 2.0,
+        ),
+        button,
+    );
+    let editor = editor_open.then(|| {
+        let top = if below {
+            row_top + row_height + EDITOR_GAP
+        } else {
+            panel.min.y + PAD
+        };
+        Rect::from_min_size(
+            pos2(panel.min.x + PAD, top),
+            vec2(inner_width, editor_height),
+        )
+    });
+    PopoverLayout {
+        panel,
+        items,
+        editor_button,
+        divider,
+        editor,
+    }
 }
 
 /// The hover label for a button, with its shortcut.
@@ -267,14 +344,64 @@ mod tests {
             Rect::from_min_max(pos2(400., 200.), pos2(1400., 700.)),
             screen(),
         );
-        let colors = popover_layout(Popover::Color, &bar, screen());
+        let colors = popover_layout(Popover::Color, 8, &bar, screen(), false);
         assert_eq!(colors.items.len(), 8);
         assert!(screen().contains_rect(colors.panel));
         assert!(!colors.panel.intersects(bar.panel));
-        let widths = popover_layout(Popover::Width, &bar, screen());
+        assert_eq!(colors.editor, None);
+        let widths = popover_layout(Popover::Width, 8, &bar, screen(), false);
         assert_eq!(widths.items.len(), 3);
-        for item in &widths.items {
+        for item in widths.items.iter().chain([&widths.editor_button]) {
             assert!(widths.panel.contains_rect(*item));
+        }
+        assert!(widths.items[2].right() < widths.divider);
+        assert!(widths.divider < widths.editor_button.left());
+    }
+
+    #[test]
+    fn the_color_popover_fits_any_number_of_colors() {
+        let bar = edit_bar(
+            Rect::from_min_max(pos2(400., 200.), pos2(1400., 700.)),
+            screen(),
+        );
+        let few = popover_layout(Popover::Color, 2, &bar, screen(), true);
+        assert_eq!(few.items.len(), 2);
+        // Room for the picker; the row centered in it.
+        let editor = few.editor.unwrap();
+        assert!(editor.width() >= 220.0);
+        let row = few.items[0].union(few.editor_button);
+        assert!((row.center().x - editor.center().x).abs() < 0.01);
+        let many = popover_layout(Popover::Color, 24, &bar, screen(), false);
+        assert_eq!(many.items.len(), 24);
+        assert!(screen().contains_rect(many.panel));
+        assert!(many.items[23].right() < many.editor_button.left());
+    }
+
+    #[test]
+    fn the_editor_opens_away_from_the_bar_and_keeps_the_items_in_place() {
+        for sel in [
+            // Room below: the popover hangs below the bar.
+            Rect::from_min_max(pos2(400., 200.), pos2(1400., 500.)),
+            // No room below: it sits above the bar.
+            Rect::from_min_max(pos2(400., 200.), pos2(1400., 1040.)),
+            // Room below only while the editor is closed: above too.
+            Rect::from_min_max(pos2(400., 200.), pos2(1400., 800.)),
+        ] {
+            let bar = edit_bar(sel, screen());
+            for kind in [Popover::Color, Popover::Width] {
+                let closed = popover_layout(kind, 8, &bar, screen(), false);
+                let open = popover_layout(kind, 8, &bar, screen(), true);
+                assert_eq!(open.items, closed.items, "{kind:?} {sel:?}");
+                let editor = open.editor.unwrap();
+                assert!(open.panel.contains_rect(editor));
+                assert!(!open.panel.intersects(bar.panel));
+                let away = if open.panel.top() > bar.panel.bottom() {
+                    editor.top() > open.items[0].bottom()
+                } else {
+                    editor.bottom() < open.items[0].top()
+                };
+                assert!(away, "{kind:?} {sel:?}");
+            }
         }
     }
 

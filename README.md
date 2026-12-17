@@ -18,6 +18,7 @@ Press **PrintScreen** and the screen freezes under a dim overlay. From there:
 
 - **Pick what to capture.** A bar at the top switches between *Area* (drag a rectangle), *Screen* (click a monitor) and *All screens* (everything, laid out like your monitors are). Keys **1**, **2** and **3** do the same.
 - **Draw on it.** Rectangles, ellipses, lines, arrows, a pen and text. Hold **Shift** for squares, circles and straight lines. Lines and arrows bend when you drag their middle handle, and double-clicking any shape lets you write in the middle of it.
+- **Make the colors yours.** The colors on offer are yours to arrange in *Settings > Colors*: change, add or remove them (up to 24). Besides them and the 3 widths, the button at the end of each popover holds one color and one width of your own: it opens a color picker (with a hex field and your recent colors) or a width slider right there. They stick around for next time.
 - **Copy or save.** **Enter** or **Ctrl+C** copies to the clipboard (that's the main thing). **Ctrl+S** saves a PNG, **Ctrl+Shift+S** asks where.
 
 A few other things that turned out to matter:

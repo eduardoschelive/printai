@@ -65,10 +65,6 @@ fn main() {
         event_loop.create_proxy(),
         AppEvent::Tray,
     )));
-    tray_icon::menu::MenuEvent::set_event_handler(Some(std::sync::Arc::new(forward(
-        event_loop.create_proxy(),
-        AppEvent::Menu,
-    ))));
     let on_printscreen = forward(event_loop.create_proxy(), |()| AppEvent::PrintScreen);
     let _hook = match platform::start_printscreen_hook(move || on_printscreen(())) {
         Ok(guard) => Some(guard),

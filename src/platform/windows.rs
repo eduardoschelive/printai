@@ -465,6 +465,43 @@ pub fn pick_folder(start: Option<&std::path::Path>) -> Option<std::path::PathBuf
     dialog.pick_folder()
 }
 
+/// For the tray menu: what overlays get (no taskbar button, never in a
+/// capture, no DWM show/hide animation), plus Windows 11's rounded corners
+/// with a border in the menu's own tone.
+pub fn tweak_menu_window(window: &winit::window::Window) {
+    use windows::Win32::Graphics::Dwm::{
+        DWM_WINDOW_CORNER_PREFERENCE, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE,
+        DWMWCP_ROUND, DwmSetWindowAttribute,
+    };
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    tweak_overlay(window);
+    let hwnd = match window.window_handle().map(|h| h.as_raw()) {
+        Ok(RawWindowHandle::Win32(h)) => windows::Win32::Foundation::HWND(h.hwnd.get() as *mut _),
+        _ => return,
+    };
+    let round = DWMWCP_ROUND;
+    // COLORREF is 0x00BBGGRR: rgb(52, 48, 62).
+    let border: u32 = 0x003E_3034;
+    // SAFETY: `hwnd` is live; each attribute gets a pointer to a value of the
+    // type it expects, with its exact size. Both fail harmlessly before
+    // Windows 11.
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&raw const round).cast(),
+            std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            (&raw const border).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+    }
+}
+
 /// Windows 11 touches for the settings window: rounded corners, the dark
 /// title-bar theme, and the app icon in the taskbar.
 pub fn tweak_settings_window(window: &winit::window::Window) {

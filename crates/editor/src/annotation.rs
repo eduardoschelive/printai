@@ -4,7 +4,8 @@
 
 use egui::{Color32, Pos2, Vec2};
 
-/// The colors offered: purple, red, orange, yellow, green, blue, white, black.
+/// The colors offered out of the box: purple, red, orange, yellow, green,
+/// blue, white, black. The user can change them (see `Palette`).
 pub const PALETTE: [Color32; 8] = [
     Color32::from_rgb(139, 92, 246),
     Color32::from_rgb(239, 68, 68),
@@ -16,8 +17,188 @@ pub const PALETTE: [Color32; 8] = [
     Color32::from_rgb(17, 17, 17),
 ];
 
+/// The most colors a palette can hold.
+pub const MAX_COLORS: usize = 24;
+/// Past this many colors the color popover gets wide enough to crowd the
+/// screen next to small selections; the settings warn about it.
+pub const MANY_COLORS: usize = 12;
+
+/// The colors offered while drawing, as the user arranged them: at least
+/// one, at most `MAX_COLORS`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Palette(Vec<Color32>);
+
+impl Default for Palette {
+    fn default() -> Self {
+        Self(PALETTE.to_vec())
+    }
+}
+
+impl Palette {
+    /// A palette of `colors` (RGB, e.g. from the config file), if it has an
+    /// allowed number of them.
+    pub fn from_rgb(colors: &[[u8; 3]]) -> Option<Self> {
+        (1..=MAX_COLORS).contains(&colors.len()).then(|| {
+            Self(
+                colors
+                    .iter()
+                    .map(|[r, g, b]| Color32::from_rgb(*r, *g, *b))
+                    .collect(),
+            )
+        })
+    }
+
+    pub fn to_rgb(&self) -> Vec<[u8; 3]> {
+        self.0.iter().map(|c| [c.r(), c.g(), c.b()]).collect()
+    }
+
+    pub fn colors(&self) -> &[Color32] {
+        &self.0
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn contains(&self, color: Color32) -> bool {
+        self.0.contains(&color)
+    }
+
+    /// Whether another color fits.
+    pub fn can_add(&self) -> bool {
+        self.0.len() < MAX_COLORS
+    }
+
+    /// Whether a color can go (the last one stays).
+    pub fn can_remove(&self) -> bool {
+        self.0.len() > 1
+    }
+
+    /// Whether there are enough colors to crowd the color popover.
+    pub fn is_crowded(&self) -> bool {
+        self.0.len() > MANY_COLORS
+    }
+
+    pub fn set(&mut self, index: usize, color: Color32) {
+        if let Some(c) = self.0.get_mut(index) {
+            *c = color.to_opaque();
+        }
+    }
+
+    /// Adds `color` at the end, if it fits; returns whether it did.
+    pub fn add(&mut self, color: Color32) -> bool {
+        let fits = self.can_add();
+        if fits {
+            self.0.push(color.to_opaque());
+        }
+        fits
+    }
+
+    /// Removes color `index`, unless it is the last one left.
+    pub fn remove(&mut self, index: usize) {
+        if self.can_remove() && index < self.0.len() {
+            self.0.remove(index);
+        }
+    }
+}
+
 /// Stroke widths offered (thin, medium, thick), in physical pixels.
 pub const WIDTHS: [f32; 3] = [3.0, 6.0, 10.0];
+
+/// The thinnest and thickest stroke the custom width can be set to, in
+/// physical pixels.
+pub const MIN_WIDTH: f32 = 1.0;
+pub const MAX_WIDTH: f32 = 40.0;
+
+/// How many recently made colors the color picker keeps.
+pub const RECENT_COLORS: usize = 8;
+
+/// The user's own color and width, offered after the palette and `WIDTHS`
+/// and made with the color picker and the width slider (`None`
+/// until then); and the colors last made with the picker, newest first.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Custom {
+    pub color: Option<Color32>,
+    pub width: Option<f32>,
+    pub recent: [Option<Color32>; RECENT_COLORS],
+}
+
+impl Custom {
+    pub fn set_color(&mut self, color: Color32) {
+        self.color = Some(color.to_opaque());
+    }
+
+    /// Sets the custom width, in whole pixels within `MIN_WIDTH..=MAX_WIDTH`.
+    pub fn set_width(&mut self, width: f32) {
+        self.width = Some(clamp_width(width));
+    }
+
+    /// Whether `color` is the custom color rather than one of `palette`.
+    pub fn is_color(&self, color: Color32, palette: &Palette) -> bool {
+        self.color == Some(color) && !palette.contains(color)
+    }
+
+    /// Whether `width` is the custom width rather than a built-in one.
+    pub fn is_width(&self, width: f32) -> bool {
+        self.width == Some(width) && !WIDTHS.contains(&width)
+    }
+
+    /// The custom color as RGB (e.g. for the config file).
+    pub fn color_rgb(&self) -> Option<[u8; 3]> {
+        self.color.map(|c| [c.r(), c.g(), c.b()])
+    }
+
+    pub fn set_color_rgb(&mut self, [r, g, b]: [u8; 3]) {
+        self.color = Some(Color32::from_rgb(r, g, b));
+    }
+
+    /// Puts `color` first among the recent colors, once; the oldest drops
+    /// off when they are full.
+    pub fn remember(&mut self, color: Color32) {
+        let color = Some(color.to_opaque());
+        let end = self
+            .recent
+            .iter()
+            .position(|c| *c == color)
+            .unwrap_or(RECENT_COLORS - 1);
+        self.recent.copy_within(0..end, 1);
+        self.recent[0] = color;
+    }
+
+    /// The recent colors as RGB, newest first (e.g. for the config file).
+    pub fn recent_parts(&self) -> Vec<[u8; 3]> {
+        self.recent_colors()
+            .map(|c| [c.r(), c.g(), c.b()])
+            .collect()
+    }
+
+    /// Replaces the recent colors with `parts` (RGB, newest first); extra
+    /// ones are dropped.
+    pub fn set_recent_parts(&mut self, parts: &[[u8; 3]]) {
+        self.recent = [None; RECENT_COLORS];
+        for (slot, [r, g, b]) in self.recent.iter_mut().zip(parts) {
+            *slot = Some(Color32::from_rgb(*r, *g, *b));
+        }
+    }
+
+    /// The recent colors, newest first.
+    pub fn recent_colors(&self) -> impl Iterator<Item = Color32> + '_ {
+        self.recent.iter().flatten().copied()
+    }
+}
+
+/// `width` in whole pixels within `MIN_WIDTH..=MAX_WIDTH`.
+pub fn clamp_width(width: f32) -> f32 {
+    if width.is_finite() {
+        width.round().clamp(MIN_WIDTH, MAX_WIDTH)
+    } else {
+        WIDTHS[1]
+    }
+}
 
 /// A shape shorter than this (in pixels) is an accidental click.
 const MIN_SIZE: f32 = 2.0;
@@ -702,13 +883,18 @@ fn moving_average(points: &[Pos2], radius: usize) -> Vec<Pos2> {
         .collect()
 }
 
-/// Font size (pixels) for text, following the width choice: small, medium,
-/// large.
+/// Font size (pixels) for text, following the stroke width: 20, 30 and 44
+/// for the built-in thin, medium and thick widths, and on the lines through
+/// them for any other width.
 pub fn text_size(width: f32) -> f32 {
-    match WIDTHS.iter().position(|w| *w == width) {
-        Some(i) => [20.0, 30.0, 44.0][i],
-        None => width * 5.0,
-    }
+    const POINTS: [(f32, f32); 3] = [(3.0, 20.0), (6.0, 30.0), (10.0, 44.0)];
+    let [(w0, s0), (w1, s1), (w2, s2)] = POINTS;
+    let size = if width <= w1 {
+        s0 + (width - w0) * (s1 - s0) / (w1 - w0)
+    } else {
+        s1 + (width - w1) * (s2 - s1) / (w2 - w1)
+    };
+    size.max(8.0)
 }
 
 /// How wide the head is on each side of the shaft, relative to its length
@@ -1011,6 +1197,92 @@ mod tests {
     #[test]
     fn text_size_follows_the_width_choice() {
         assert_eq!(WIDTHS.map(text_size), [20.0, 30.0, 44.0]);
+    }
+
+    #[test]
+    fn text_size_follows_any_width_smoothly() {
+        assert_eq!(text_size(4.5), 25.0);
+        assert_eq!(text_size(8.0), 37.0);
+        // Thinner and thicker than the built-in widths keep the nearest slope.
+        assert!((text_size(1.0) - 40.0 / 3.0).abs() < 1e-4);
+        assert_eq!(text_size(20.0), 79.0);
+    }
+
+    #[test]
+    fn the_custom_style_is_told_apart_from_the_built_in_one() {
+        let mut custom = Custom::default();
+        let teal = Color32::from_rgb(20, 184, 166);
+        let palette = Palette::default();
+        assert!(!custom.is_color(teal, &palette));
+        custom.set_color(teal);
+        assert!(custom.is_color(teal, &palette));
+        custom.set_color(PALETTE[2]);
+        assert!(
+            !custom.is_color(PALETTE[2], &palette),
+            "a built-in color stays built-in"
+        );
+        custom.set_width(13.4);
+        assert_eq!(custom.width, Some(13.0));
+        assert!(custom.is_width(13.0));
+        custom.set_width(WIDTHS[0]);
+        assert!(!custom.is_width(WIDTHS[0]));
+    }
+
+    #[test]
+    fn recent_colors_keep_the_newest_first_once_each() {
+        let mut custom = Custom::default();
+        assert_eq!(custom.recent_colors().count(), 0);
+        let grey = |v| Color32::from_rgb(v, v, v);
+        for v in 1..=3 {
+            custom.remember(grey(v));
+        }
+        custom.remember(grey(1));
+        let recent: Vec<_> = custom.recent_colors().collect();
+        assert_eq!(recent, [grey(1), grey(3), grey(2)]);
+        for v in 10..20 {
+            custom.remember(grey(v));
+        }
+        let recent: Vec<_> = custom.recent_colors().collect();
+        assert_eq!(recent, (12..20).rev().map(grey).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_palette_keeps_between_one_and_the_most_colors() {
+        let mut palette = Palette::default();
+        assert_eq!(palette.colors(), PALETTE);
+        let teal = Color32::from_rgb(20, 184, 166);
+        palette.set(1, teal);
+        assert_eq!(palette.colors()[1], teal);
+        assert!(!palette.is_crowded());
+        while palette.add(teal) {}
+        assert_eq!(palette.len(), MAX_COLORS);
+        assert!(palette.is_crowded() && !palette.can_add());
+        for _ in 0..MAX_COLORS + 3 {
+            palette.remove(0);
+        }
+        assert_eq!(palette.len(), 1, "the last color stays");
+        palette.remove(7);
+        assert_eq!(palette.len(), 1);
+    }
+
+    #[test]
+    fn a_palette_comes_from_a_usable_number_of_colors() {
+        assert_eq!(
+            Palette::from_rgb(&[[1, 2, 3]]).map(|p| p.to_rgb()),
+            Some(vec![[1, 2, 3]])
+        );
+        assert_eq!(Palette::from_rgb(&[]), None);
+        assert_eq!(Palette::from_rgb(&[[0, 0, 0]; MAX_COLORS + 1]), None);
+        assert_eq!(Palette::default().to_rgb().len(), PALETTE.len());
+    }
+
+    #[test]
+    fn the_custom_width_is_kept_in_a_usable_range() {
+        let mut custom = Custom::default();
+        custom.set_width(0.2);
+        assert_eq!(custom.width, Some(MIN_WIDTH));
+        custom.set_width(300.0);
+        assert_eq!(custom.width, Some(MAX_WIDTH));
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! Plain-text settings: `key = value` lines in `config.txt`.
 
+use printai_editor::annotation::{Custom, MAX_WIDTH, MIN_WIDTH, Palette};
 use printai_editor::overlay_ui::CaptureMode;
 use std::path::{Path, PathBuf};
 
@@ -22,6 +23,11 @@ pub struct Config {
     pub save_dir: Option<PathBuf>,
     /// Save also copies to the clipboard.
     pub copy_on_save: bool,
+    /// The user's own color and width, and the colors last made with the
+    /// color picker.
+    pub custom: Custom,
+    /// The colors offered while drawing.
+    pub palette: Palette,
 }
 
 impl Default for Config {
@@ -36,6 +42,8 @@ impl Default for Config {
             remember_style: true,
             save_dir: None,
             copy_on_save: false,
+            custom: Custom::default(),
+            palette: Palette::default(),
         }
     }
 }
@@ -103,6 +111,34 @@ pub fn parse(text: &str) -> Config {
                     config.copy_on_save = on;
                 }
             }
+            "colors" => {
+                let colors: Option<Vec<[u8; 3]>> = value.split(',').map(parse_hex_rgb).collect();
+                if let Some(palette) = colors.as_deref().and_then(Palette::from_rgb) {
+                    config.palette = palette;
+                }
+            }
+            "custom_color" => {
+                if let Some(rgb) = parse_hex_rgb(value) {
+                    config.custom.set_color_rgb(rgb);
+                }
+            }
+            "custom_width" => {
+                if let Ok(width) = value.parse::<f32>()
+                    && (MIN_WIDTH..=MAX_WIDTH).contains(&width)
+                {
+                    config.custom.set_width(width);
+                }
+            }
+            "recent_colors" => {
+                let colors: Option<Vec<[u8; 3]>> = value
+                    .split(',')
+                    .filter(|c| !c.trim().is_empty())
+                    .map(parse_hex_rgb)
+                    .collect();
+                if let Some(colors) = colors {
+                    config.custom.set_recent_parts(&colors);
+                }
+            }
             _ => {}
         }
     }
@@ -129,11 +165,36 @@ pub fn render(config: &Config) -> String {
     if let Some(dir) = &config.save_dir {
         out += &format!("save_dir = {}\n", dir.display());
     }
+    if config.palette != Palette::default() {
+        let colors: Vec<String> = config
+            .palette
+            .to_rgb()
+            .iter()
+            .map(|[r, g, b]| format!("{r:02x}{g:02x}{b:02x}"))
+            .collect();
+        out += &format!("colors = {}\n", colors.join(","));
+    }
+    if let Some([r, g, b]) = config.custom.color_rgb() {
+        out += &format!("custom_color = {r:02x}{g:02x}{b:02x}\n");
+    }
+    if let Some(width) = config.custom.width {
+        out += &format!("custom_width = {width}\n");
+    }
+    let recent: Vec<String> = config
+        .custom
+        .recent_parts()
+        .iter()
+        .map(|[r, g, b]| format!("{r:02x}{g:02x}{b:02x}"))
+        .collect();
+    if !recent.is_empty() {
+        out += &format!("recent_colors = {}\n", recent.join(","));
+    }
     out
 }
 
 /// `rrggbb` (optionally with a leading `#`) as RGB.
 fn parse_hex_rgb(text: &str) -> Option<[u8; 3]> {
+    let text = text.trim();
     let hex = text.strip_prefix('#').unwrap_or(text);
     if hex.len() != 6 || !hex.is_ascii() {
         return None;
@@ -249,8 +310,65 @@ mod tests {
             remember_style: false,
             save_dir: Some(PathBuf::from("D:\\Prints")),
             copy_on_save: true,
+            custom: {
+                let mut custom = Custom::default();
+                custom.set_color_rgb([20, 184, 166]);
+                custom.set_width(12.0);
+                custom.set_recent_parts(&[[250, 128, 0], [1, 2, 3]]);
+                custom
+            },
+            palette: Palette::from_rgb(&[[20, 184, 166], [236, 72, 153]]).unwrap_or_default(),
         };
         assert_eq!(parse(&render(&config)), config);
+    }
+
+    #[test]
+    fn recent_colors_are_read_newest_first_and_damage_is_ignored() {
+        let config = parse("recent_colors = 14b8a6, ef4444");
+        assert_eq!(
+            config.custom.recent_parts(),
+            [[20, 184, 166], [239, 68, 68]]
+        );
+        assert_eq!(
+            parse("recent_colors = 14b8a6,nope").custom,
+            Custom::default()
+        );
+        assert!(!render(&Config::default()).contains("recent_colors"));
+    }
+
+    #[test]
+    fn parse_the_custom_color_and_width() {
+        let config = parse("custom_color = #14B8A6\ncustom_width = 12");
+        assert_eq!(config.custom.color_rgb(), Some([20, 184, 166]));
+        assert_eq!(config.custom.width, Some(12.0));
+    }
+
+    #[test]
+    fn the_palette_is_read_and_a_damaged_one_ignored() {
+        let config = parse("colors = 14b8a6, #EC4899");
+        assert_eq!(config.palette.to_rgb(), [[20, 184, 166], [236, 72, 153]]);
+        let too_many = vec!["111111"; 25].join(",");
+        for text in [
+            "colors = ".to_owned(),
+            "colors = 14b8a6,nope".to_owned(),
+            format!("colors = {too_many}"),
+        ] {
+            assert_eq!(parse(&text).palette, Palette::default(), "{text}");
+        }
+        assert!(!render(&Config::default()).contains("colors ="));
+    }
+
+    #[test]
+    fn a_damaged_custom_style_is_ignored() {
+        for text in [
+            "custom_color = 14b8a",
+            "custom_color = zzzzzz",
+            "custom_width = banana",
+            "custom_width = 0",
+            "custom_width = 400",
+        ] {
+            assert_eq!(parse(text).custom, Custom::default(), "{text}");
+        }
     }
 
     #[test]

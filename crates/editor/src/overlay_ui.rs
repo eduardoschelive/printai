@@ -4,12 +4,13 @@
 //! animations. Independent of windows and GPU so it can be tested headless.
 
 use crate::anim::{Tween, progress};
-use crate::annotation::{
-    Annotation, PALETTE, Shape as Drawn, Tool, WIDTHS, label_size, smooth_points,
-};
+use crate::annotation::{Annotation, Shape as Drawn, Tool, WIDTHS, label_size, smooth_points};
 use crate::desktop::{DeskRect, Desktop, Handle};
-use crate::edit_bar::{BarButton, EditBar, Popover, edit_bar, popover_layout, tooltip};
+use crate::edit_bar::{
+    BarButton, EditBar, Popover, PopoverLayout, edit_bar, popover_layout, tooltip,
+};
 use crate::fonts::TEXT_FAMILY;
+use crate::picker::{self, Hsv};
 use egui::epaint::{RectShape, Shadow};
 use egui::{
     Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Key, Painter, PointerButton, Pos2, Rect,
@@ -136,6 +137,13 @@ pub fn mode_bar(screen: Rect) -> [(CaptureMode, Rect); 3] {
     })
 }
 
+/// The top of the screen the mode bar and the hint under it take up.
+fn mode_bar_area(screen: Rect) -> Rect {
+    let bar = mode_bar(screen);
+    let panel = bar[0].1.union(bar[2].1).expand(BAR_PADDING);
+    Rect::from_min_max(panel.min, pos2(panel.max.x, panel.max.y + 44.0))
+}
+
 fn mode_bar_hit(screen: Rect, p: Pos2) -> Option<CaptureMode> {
     mode_bar(screen)
         .into_iter()
@@ -164,8 +172,73 @@ enum Pressed {
     Mode(CaptureMode),
     Swatch(usize),
     Width(usize),
+    /// The popover's button that opens or closes its detailed editor.
+    EditorButton,
     /// A click outside an open popover, which only closes it.
     Dismiss,
+    /// Dragging in the detailed editor: the color square, the hue bar, the
+    /// width slider.
+    PickSv,
+    PickHue,
+    PickWidth,
+    /// One of the color picker's recent colors.
+    Recent(usize),
+}
+
+/// The detailed editor's parts, inside the open popover.
+#[derive(Debug, Clone, Copy)]
+enum EditorLayout {
+    Color(picker::ColorLayout),
+    Width(picker::WidthLayout),
+}
+
+impl EditorLayout {
+    fn new(kind: Popover, popover: &PopoverLayout) -> Option<Self> {
+        let area = popover.editor?;
+        Some(match kind {
+            Popover::Color => Self::Color(picker::color_layout(area)),
+            Popover::Width => Self::Width(picker::width_layout(area)),
+        })
+    }
+
+    /// What a press at `p` grabs, if anything.
+    fn part_at(&self, p: Pos2) -> Option<Pressed> {
+        match self {
+            Self::Color(l) if l.square.contains(p) => Some(Pressed::PickSv),
+            Self::Color(l) if l.hue.expand(4.0).contains(p) => Some(Pressed::PickHue),
+            Self::Color(l) => l.recent_at(p).map(Pressed::Recent),
+            Self::Width(l) if l.track.expand2(vec2(8.0, 4.0)).contains(p) => {
+                Some(Pressed::PickWidth)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// What the color picker shows and changes: the custom color, or the color
+/// in use as a starting point before there is one.
+fn picker_color(desk: &Desktop) -> Color32 {
+    desk.custom().color.unwrap_or(desk.style().color)
+}
+
+/// What the width slider shows and changes, likewise.
+fn slider_width(desk: &Desktop) -> f32 {
+    desk.custom().width.unwrap_or(desk.style().width)
+}
+
+/// The color being edited as hue, saturation and value: the last one the
+/// picker made while it is still that color (so the hue survives dragging
+/// to grey or black), else `color`.
+fn shown_hsv(state: &OverlayState, color: Color32) -> Hsv {
+    state
+        .hsv
+        .filter(|hsv| hsv.to_color() == color)
+        .unwrap_or_else(|| Hsv::from_color(color))
+}
+
+/// The id of the color picker's hex field.
+fn hex_id() -> Id {
+    Id::unique("custom-hex")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -194,6 +267,16 @@ pub struct OverlayState {
     tools_since: Option<f64>,
     hint: Option<(&'static str, f64)>,
     popover: Option<(Popover, f64)>,
+    /// The popover's detailed editor is open, since when (NaN until its
+    /// first frame).
+    editor: Option<f64>,
+    /// See `shown_hsv`.
+    hsv: Option<Hsv>,
+    /// The current drag in the color picker changed the color: it joins the
+    /// recent colors when it ends.
+    picked: bool,
+    /// The popover's panel as drawn, growing when the editor opens.
+    popover_panel: Option<Tween<Rect>>,
     hovered: Option<(BarButton, f64)>,
     /// The text box being typed in on this monitor (from the last frame), and
     /// whether it already got keyboard focus.
@@ -302,8 +385,128 @@ pub fn overlay_ui(
         state.text_rect = None;
     } else {
         text_editor(ui, state, desk, map);
+        hex_editor(ui, state, desk, map, view, now);
     }
     outcome
+}
+
+/// The open popover on this monitor and its layout.
+fn popover_here(
+    state: &OverlayState,
+    desk: &Desktop,
+    map: Mapping,
+    view: &OverlayView,
+) -> Option<(Popover, PopoverLayout)> {
+    let bar = bar_here(desk, map, view)?;
+    let (kind, _) = state.popover?;
+    Some((
+        kind,
+        popover_layout(
+            kind,
+            desk.palette().len(),
+            &bar,
+            map.screen,
+            state.editor.is_some(),
+        ),
+    ))
+}
+
+/// The open detailed editor on this monitor and its layout.
+fn editor_here(
+    state: &OverlayState,
+    desk: &Desktop,
+    map: Mapping,
+    view: &OverlayView,
+) -> Option<(Popover, EditorLayout)> {
+    let (kind, popover) = popover_here(state, desk, map, view)?;
+    EditorLayout::new(kind, &popover).map(|layout| (kind, layout))
+}
+
+/// The color picker's hex field, when the picker is open here.
+fn hex_editor(
+    ui: &mut egui::Ui,
+    state: &mut OverlayState,
+    desk: &mut Desktop,
+    map: Mapping,
+    view: &OverlayView,
+    now: f64,
+) {
+    let Some((Popover::Color, EditorLayout::Color(layout))) = editor_here(state, desk, map, view)
+    else {
+        return;
+    };
+    // Not while the popover is still growing to make room for it.
+    if state
+        .popover_panel
+        .as_ref()
+        .is_some_and(|panel| panel.is_animating(now))
+    {
+        ui.ctx().request_repaint();
+        return;
+    }
+    let current = picker_color(desk);
+    if let Some(color) = picker::hex_field(ui, layout.field, hex_id(), current, 1.0) {
+        desk.set_custom_color(color);
+        desk.remember_color(color);
+        state.hsv = Some(Hsv::from_color(color));
+    }
+}
+
+/// Applies a press or drag in the detailed editor at `p`: changes the custom
+/// color or width, and draws with it.
+fn pick(
+    state: &mut OverlayState,
+    desk: &mut Desktop,
+    pressed: Pressed,
+    layout: EditorLayout,
+    p: Pos2,
+) {
+    match (pressed, layout) {
+        (Pressed::PickSv | Pressed::PickHue, EditorLayout::Color(l)) => {
+            let current = picker_color(desk);
+            let mut hsv = shown_hsv(state, current);
+            if pressed == Pressed::PickSv {
+                (hsv.s, hsv.v) = picker::sv_at(l.square, p);
+            } else {
+                hsv.h = picker::hue_at(l.hue, p);
+            }
+            state.hsv = Some(hsv);
+            if hsv.to_color() != current || desk.style().color != current {
+                desk.set_custom_color(hsv.to_color());
+                state.picked = true;
+            }
+        }
+        (Pressed::PickWidth, EditorLayout::Width(l)) => {
+            let width = picker::width_at(l.track, p);
+            if desk.custom().width != Some(width) || desk.style().width != width {
+                desk.set_custom_width(width);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Opens or closes the popover's detailed editor. Opening it draws with the
+/// custom color or width, when there is one.
+fn toggle_editor(state: &mut OverlayState, desk: &mut Desktop, kind: Popover) {
+    if state.editor.take().is_some() {
+        return;
+    }
+    state.editor = Some(f64::NAN);
+    state.hsv = None;
+    let custom = desk.custom();
+    match kind {
+        Popover::Color => {
+            if let Some(color) = custom.color {
+                desk.set_color(color);
+            }
+        }
+        Popover::Width => {
+            if let Some(width) = custom.width {
+                desk.set_width(width);
+            }
+        }
+    }
 }
 
 /// The text box for the text being typed, if it sits on this monitor: an
@@ -377,9 +580,12 @@ struct Input {
     hover: Option<Pos2>,
     /// The pointer actually moved (`Some(p)`) or left (`None`) this frame.
     pointer_event: Option<Option<Pos2>>,
+    /// A text field (the color picker's hex field) has keyboard focus.
+    field_focused: bool,
 }
 
 fn read_input(ctx: &egui::Context) -> Input {
+    let field_focused = picker::hex_field_focused(ctx, hex_id());
     ctx.input(|i| {
         let command = i.modifiers.command;
         let plain = |key| !command && i.key_pressed(key);
@@ -430,6 +636,7 @@ fn read_input(ctx: &egui::Context) -> Input {
                 egui::Event::PointerGone => Some(None),
                 _ => None,
             }),
+            field_focused,
         }
     })
 }
@@ -456,7 +663,11 @@ fn handle_input(
     view: &OverlayView,
 ) -> Option<OverlayOutcome> {
     desk.set_constrain(input.shift);
+    if input.escape && state.editor.take().is_some() {
+        return None;
+    }
     if input.escape && state.popover.take().is_some() {
+        state.editor = None;
         return None;
     }
     // While typing text, keys belong to the text box: Esc only finishes the
@@ -466,7 +677,7 @@ fn handle_input(
         desk.commit_text();
         return None;
     }
-    let input = &if typing {
+    let input = &if typing || input.field_focused {
         Input {
             pressed: input.pressed,
             released: input.released,
@@ -514,13 +725,17 @@ fn handle_input(
     }
 
     let bar = bar_here(desk, map, view);
-    let popover = state
-        .popover
-        .zip(bar.as_ref())
-        .map(|((kind, _), bar)| (kind, popover_layout(kind, bar, map.screen)));
+    let popover = popover_here(state, desk, map, view);
+    let editor = editor_here(state, desk, map, view).map(|(_, layout)| layout);
     if input.pressed
         && let Some(p) = input.pos
     {
+        let on_editor = editor.and_then(|layout| layout.part_at(p)).or_else(|| {
+            popover
+                .as_ref()
+                .filter(|(_, layout)| layout.editor_button.contains(p))
+                .map(|_| Pressed::EditorButton)
+        });
         let controls_here = desk.controls_monitor() == view.monitor;
         let item = popover.as_ref().and_then(|(kind, layout)| {
             layout
@@ -529,10 +744,11 @@ fn handle_input(
                 .position(|r| r.contains(p))
                 .map(|i| (*kind, i))
         });
-        state.pressed = match item {
-            Some((Popover::Color, i)) => Some(Pressed::Swatch(i)),
-            Some((Popover::Width, i)) => Some(Pressed::Width(i)),
-            None => bar
+        state.pressed = match (on_editor, item) {
+            (Some(part), _) => Some(part),
+            (None, Some((Popover::Color, i))) => Some(Pressed::Swatch(i)),
+            (None, Some((Popover::Width, i))) => Some(Pressed::Width(i)),
+            (None, None) => bar
                 .as_ref()
                 .and_then(|b| b.hit(p))
                 .map(Pressed::Bar)
@@ -549,6 +765,12 @@ fn handle_input(
                         .map(|_| Pressed::Dismiss)
                 }),
         };
+        if let Some(part @ (Pressed::PickSv | Pressed::PickHue | Pressed::PickWidth)) =
+            state.pressed
+            && let Some(layout) = editor
+        {
+            pick(state, desk, part, layout, p);
+        }
         let in_text_box = state.text_rect.is_some_and(|r| r.contains(p));
         if state.pressed.is_none() && popover.is_none() && !in_text_box {
             desk.press(map.to_global(p));
@@ -556,12 +778,49 @@ fn handle_input(
         }
     }
 
+    // Dragging in the detailed editor follows the pointer.
+    if !input.pressed
+        && let (Some(part @ (Pressed::PickSv | Pressed::PickHue | Pressed::PickWidth)), Some(p)) =
+            (state.pressed, input.pos)
+        && let Some(layout) = editor
+    {
+        pick(state, desk, part, layout, p);
+    }
+
     if !input.released {
         return None;
     }
     let released_on = |hit: Option<Pressed>, pressed: Pressed| hit == Some(pressed);
     match state.pressed.take() {
-        Some(Pressed::Dismiss) => state.popover = None,
+        Some(Pressed::Dismiss) => {
+            state.popover = None;
+            state.editor = None;
+        }
+        Some(Pressed::PickSv | Pressed::PickHue) => {
+            if std::mem::take(&mut state.picked) {
+                desk.remember_color(desk.style().color);
+            }
+        }
+        Some(Pressed::PickWidth) => {}
+        Some(Pressed::Recent(i)) => {
+            let on_it = editor
+                .zip(input.pos)
+                .and_then(|(layout, p)| layout.part_at(p))
+                == Some(Pressed::Recent(i));
+            if on_it && let Some(color) = desk.custom().recent[i] {
+                desk.set_custom_color(color);
+                desk.remember_color(color);
+            }
+        }
+        Some(Pressed::EditorButton) => {
+            let on_button = popover
+                .as_ref()
+                .zip(input.pos)
+                .filter(|((_, l), p)| l.editor_button.contains(*p));
+            if let Some(((kind, _), _)) = on_button {
+                toggle_editor(state, desk, *kind);
+            }
+        }
         Some(Pressed::Swatch(i)) => {
             let hit = popover.as_ref().zip(input.pos).and_then(|((_, l), p)| {
                 l.items
@@ -570,8 +829,11 @@ fn handle_input(
                     .map(Pressed::Swatch)
             });
             if released_on(hit, Pressed::Swatch(i)) {
-                desk.set_color(PALETTE[i]);
+                if let Some(&color) = desk.palette().colors().get(i) {
+                    desk.set_color(color);
+                }
                 state.popover = None;
+                state.editor = None;
             }
         }
         Some(Pressed::Width(i)) => {
@@ -584,6 +846,7 @@ fn handle_input(
             if released_on(hit, Pressed::Width(i)) {
                 desk.set_width(WIDTHS[i]);
                 state.popover = None;
+                state.editor = None;
             }
         }
         Some(Pressed::Mode(mode)) => {
@@ -623,6 +886,7 @@ fn toggle(state: &mut OverlayState, kind: Popover) {
         Some((open, _)) if open == kind => None,
         _ => Some((kind, f64::NAN)),
     };
+    state.editor = None;
 }
 
 fn press_bar_button(
@@ -710,8 +974,7 @@ fn paint(
             if let Some(rect) = highlight
                 && hole.is_positive()
             {
-                let stroke = Stroke::new(1.0, Color32::WHITE.gamma_multiply(fade));
-                painter.rect_stroke(rect, 0.0, stroke, StrokeKind::Outside);
+                paint_area_frame(painter, rect, fade);
             }
         }
         CaptureMode::Screen | CaptureMode::AllScreens => {
@@ -790,7 +1053,10 @@ fn paint(
         && let Some(rect) = desk.current_rect()
     {
         let size = DeskRect::covering(rect);
-        paint_size_label(painter, screen, map.rect_to_local(rect), size, fade);
+        let controls_here = desk.controls_monitor() == view.monitor;
+        let avoid = controls_here.then(|| mode_bar_area(screen));
+        let local = map.rect_to_local(rect);
+        paint_size_label(painter, screen, view, local, size, avoid, fade);
     }
     if flash > 0.0 && hole.is_positive() {
         painter.rect_filled(hole, 0.0, Color32::WHITE.gamma_multiply(0.55 * flash));
@@ -798,10 +1064,7 @@ fn paint(
 
     // What the pointer is over.
     let bar = bar_here(desk, map, view);
-    let popover = state
-        .popover
-        .zip(bar.as_ref())
-        .map(|((kind, _), bar)| (kind, popover_layout(kind, bar, screen)));
+    let popover = popover_here(state, desk, map, view);
     let over_popover = popover
         .as_ref()
         .zip(input.hover)
@@ -866,6 +1129,7 @@ fn paint(
         (None, Some(_)) => {
             state.tools_since = None;
             state.popover = None;
+            state.editor = None;
         }
         _ => {}
     }
@@ -891,7 +1155,8 @@ fn paint(
         };
         paint_edit_bar(ctx, painter, screen, view, bar, &bar_view);
 
-        // The open popover grows out of its button.
+        // The open popover grows out of its button, and grows taller when its
+        // detailed editor opens.
         if let Some((kind, layout)) = &popover {
             if let Some((_, opened)) = state.popover.as_mut()
                 && opened.is_nan()
@@ -901,19 +1166,73 @@ fn paint(
             let opened = state.popover.map_or(now, |(_, t)| t);
             let grow = progress(opened, now, POP_TIME);
             animating |= grow < 1.0;
+            let panel = state
+                .popover_panel
+                .get_or_insert_with(|| Tween::new(layout.panel));
+            if grow < 1.0 || panel.target().width() != layout.panel.width() {
+                panel.snap(layout.panel);
+            } else {
+                panel.set(layout.panel, now, SWITCH_TIME);
+            }
+            animating |= panel.is_animating(now);
+            let panel = panel.value(now);
             let hovered_item = input
                 .hover
                 .and_then(|p| layout.items.iter().position(|r| r.contains(p)));
+            let hovered_editor_button = input
+                .hover
+                .is_some_and(|p| layout.editor_button.contains(p));
             paint_popover(
                 painter,
                 screen,
                 view,
-                *kind,
-                layout,
+                &PopoverView {
+                    kind: *kind,
+                    layout,
+                    panel,
+                    hovered_item,
+                    hovered_editor_button,
+                    editor_open: state.editor.is_some(),
+                    px_per_point: map.px_per_point.x,
+                },
                 desk,
-                hovered_item,
                 grow * fade,
             );
+
+            // The editor fades in once there is room for it.
+            if let Some(opened) = state.editor.as_mut()
+                && let Some(editor) = EditorLayout::new(*kind, layout)
+            {
+                if opened.is_nan() {
+                    *opened = now;
+                }
+                let appear = progress(*opened + f64::from(SWITCH_TIME) * 0.5, now, POP_TIME);
+                animating |= appear < 1.0;
+                let alpha = appear * grow * fade;
+                let painter = painter.with_clip_rect(panel.shrink(1.0));
+                let style = desk.style();
+                match editor {
+                    EditorLayout::Color(l) => {
+                        let hsv = shown_hsv(state, picker_color(desk));
+                        let recent = picker::RecentView {
+                            colors: desk.custom().recent,
+                            hovered: input.hover.and_then(|p| l.recent_at(p)),
+                        };
+                        picker::paint_color(&painter, &l, hsv, recent, alpha);
+                    }
+                    EditorLayout::Width(l) => picker::paint_width(
+                        &painter,
+                        &l,
+                        slider_width(desk),
+                        style.color,
+                        map.px_per_point.x,
+                        alpha,
+                    ),
+                }
+            }
+        } else {
+            state.editor = None;
+            state.popover_panel = None;
         }
 
         // Tooltip after hovering a button for a moment.
@@ -976,6 +1295,78 @@ fn paint(
     animating
 }
 
+/// The Area selection's frame, in printaí's look: a thin purple line and the
+/// app icon's rounded corner brackets in white over a purple glow.
+fn paint_area_frame(painter: &Painter, rect: Rect, fade: f32) {
+    if fade <= 0.0 {
+        return;
+    }
+    painter.rect_stroke(
+        rect,
+        0.0,
+        Stroke::new(1.0, ACCENT_LIGHT.gamma_multiply(0.85 * fade)),
+        StrokeKind::Outside,
+    );
+    let brackets = corner_brackets(rect.expand(1.5));
+    for bracket in &brackets {
+        painter.line(
+            bracket.clone(),
+            Stroke::new(7.0, ACCENT.gamma_multiply(0.35 * fade)),
+        );
+    }
+    for bracket in brackets {
+        painter.line(
+            bracket,
+            Stroke::new(3.0, Color32::WHITE.gamma_multiply(fade)),
+        );
+    }
+}
+
+/// The four corner brackets of `rect`, like the app icon's: arms along each
+/// edge with a rounded corner, shorter on a small selection.
+fn corner_brackets(rect: Rect) -> [Vec<Pos2>; 4] {
+    let arm = (rect.width().min(rect.height()) / 3.0).clamp(3.0, 18.0);
+    let round = (arm / 3.0).min(5.0);
+    let corners = [
+        (rect.left_top(), vec2(1.0, 1.0)),
+        (rect.right_top(), vec2(-1.0, 1.0)),
+        (rect.right_bottom(), vec2(-1.0, -1.0)),
+        (rect.left_bottom(), vec2(1.0, -1.0)),
+    ];
+    corners.map(|(c, inward)| {
+        let along_y = vec2(0.0, inward.y);
+        let along_x = vec2(inward.x, 0.0);
+        let mut points = vec![c + along_y * arm];
+        // A quarter circle from the vertical arm to the horizontal one.
+        let center = c + along_x * round + along_y * round;
+        for i in 0..=6 {
+            let t = i as f32 / 6.0 * std::f32::consts::FRAC_PI_2;
+            points.push(center - along_x * round * t.cos() - along_y * round * t.sin());
+        }
+        points.push(c + along_x * arm);
+        points
+    })
+}
+
+/// Where the size label of the selection `sel` goes: just above its top
+/// left corner; inside that corner when there is no room above or it would
+/// cover `avoid`.
+fn size_label_rect(sel: Rect, size: Vec2, screen: Rect, avoid: Option<Rect>) -> Rect {
+    let left = sel.left().clamp(
+        screen.min.x + 4.0,
+        (screen.max.x - size.x - 4.0).max(screen.min.x),
+    );
+    let above = Rect::from_min_size(pos2(left, sel.top() - 8.0 - size.y), size);
+    let fits = above.top() >= screen.min.y + 4.0
+        && !avoid.is_some_and(|r| r.expand(6.0).intersects(above));
+    if fits {
+        above
+    } else {
+        let top = (sel.top() + 10.0).max(screen.min.y + 4.0);
+        Rect::from_min_size(pos2(left.max(sel.left() + 10.0), top), size)
+    }
+}
+
 /// The Screen / All screens frame: a rounded purple border with a soft glow
 /// fading inwards (the frame hugs the monitor's edge, so it can't glow out).
 fn paint_frame(painter: &Painter, rect: Rect, alpha: f32) {
@@ -1014,18 +1405,28 @@ fn paint_dim(painter: &Painter, screen: Rect, hole: Rect, fade: f32) {
     }
 }
 
-fn paint_size_label(painter: &Painter, screen: Rect, rect: Rect, size: DeskRect, fade: f32) {
-    let (anchor, at) = if rect.min.y - screen.min.y > 20.0 {
-        (Align2::LEFT_BOTTOM, rect.left_top() + vec2(0.0, -5.0))
-    } else {
-        (Align2::LEFT_TOP, rect.left_top() + vec2(5.0, 5.0))
-    };
-    let at = pos2(at.x.max(screen.min.x + 4.0), at.y);
-    let text = format!("{} × {}", size.w, size.h);
-    let font = FontId::proportional(12.0);
-    let shadow = Color32::from_black_alpha((160.0 * fade) as u8);
-    painter.text(at + vec2(0.0, 1.0), anchor, &text, font.clone(), shadow);
-    painter.text(at, anchor, text, font, Color32::WHITE.gamma_multiply(fade));
+/// The selection's size in pixels on a glass label by its top left corner
+/// (see `size_label_rect`).
+fn paint_size_label(
+    painter: &Painter,
+    screen: Rect,
+    view: &OverlayView,
+    rect: Rect,
+    size: DeskRect,
+    avoid: Option<Rect>,
+    fade: f32,
+) {
+    if fade <= 0.0 {
+        return;
+    }
+    let galley = painter.layout_no_wrap(
+        format!("{} × {}", size.w, size.h),
+        FontId::proportional(12.0),
+        TEXT.gamma_multiply(fade),
+    );
+    let label = size_label_rect(rect, galley.size() + vec2(16.0, 8.0), screen, avoid);
+    glass(painter, screen, view, label, BUTTON_RADIUS, fade);
+    painter.galley(label.center() - galley.size() / 2.0, galley, TEXT);
 }
 
 /// A frosted panel: shadow, the blurred capture behind it, a dark tint and a
@@ -1453,11 +1854,11 @@ fn paint_bar_icon(
             );
         }
         BarButton::Width => {
-            let index = WIDTHS
-                .iter()
-                .position(|w| *w == desk.style().width)
-                .unwrap_or(1);
-            let thickness = [1.5, 3.0, 4.5][index] * s;
+            let width = desk.style().width;
+            let thickness = match WIDTHS.iter().position(|w| *w == width) {
+                Some(i) => [1.5, 3.0, 4.5][i],
+                None => (width * 0.45).clamp(1.0, 6.0),
+            } * s;
             painter.line_segment([at(2.0, 7.0), at(12.0, 7.0)], Stroke::new(thickness, color));
             painter.circle_filled(at(2.0, 7.0), thickness / 2.0, color);
             painter.circle_filled(at(12.0, 7.0), thickness / 2.0, color);
@@ -1513,16 +1914,28 @@ fn paint_bar_icon(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// What one popover frame shows.
+struct PopoverView<'a> {
+    kind: Popover,
+    layout: &'a PopoverLayout,
+    /// The panel as drawn (it grows when the editor opens).
+    panel: Rect,
+    hovered_item: Option<usize>,
+    hovered_editor_button: bool,
+    editor_open: bool,
+    px_per_point: f32,
+}
+
 fn paint_popover(
     painter: &Painter,
     screen: Rect,
     view: &OverlayView,
-    kind: Popover,
-    layout: &crate::edit_bar::PopoverLayout,
+    popover: &PopoverView,
     desk: &Desktop,
-    hovered: Option<usize>,
     alpha: f32,
 ) {
+    let (kind, layout) = (popover.kind, popover.layout);
+    let custom = desk.custom();
     let anchor = layout.panel.center_top();
     let scale = lerp(0.9..=1.0, alpha);
     let grow = |r: Rect| {
@@ -1535,17 +1948,19 @@ fn paint_popover(
         painter,
         screen,
         view,
-        grow(layout.panel),
+        grow(popover.panel),
         PANEL_RADIUS,
         alpha,
     );
     let style = desk.style();
     for (i, item) in layout.items.iter().enumerate() {
         let item = grow(*item);
-        let hover = hovered == Some(i);
+        let hover = popover.hovered_item == Some(i);
         match kind {
             Popover::Color => {
-                let color = PALETTE[i];
+                let Some(&color) = desk.palette().colors().get(i) else {
+                    continue;
+                };
                 let radius = if hover { 10.5 } else { 9.0 } * scale;
                 if color == style.color {
                     painter.circle_stroke(
@@ -1567,7 +1982,7 @@ fn paint_popover(
                 } else if hover {
                     painter.rect_filled(item, BUTTON_RADIUS, HOVER.gamma_multiply(alpha));
                 }
-                let thickness = [2.0, 4.0, 7.0][i] * scale;
+                let thickness = (WIDTHS[i] / popover.px_per_point).clamp(1.5, 12.0) * scale;
                 let (a, b) = (
                     item.left_center() + vec2(9.0, 0.0),
                     item.right_center() - vec2(9.0, 0.0),
@@ -1577,6 +1992,42 @@ fn paint_popover(
                 painter.circle_filled(a, thickness / 2.0, color);
                 painter.circle_filled(b, thickness / 2.0, color);
             }
+        }
+    }
+
+    // A thin line, then the button that opens the detailed editor.
+    let row = grow(layout.items[0]).y_range();
+    let x = anchor.x + (layout.divider - anchor.x) * scale;
+    painter.vline(
+        x,
+        (row.min + 4.0)..=(row.max - 4.0),
+        Stroke::new(1.0, GLASS_BORDER.gamma_multiply(2.0 * alpha)),
+    );
+    // It holds the custom color or width, and is marked like the others
+    // while that is in use.
+    let button = grow(layout.editor_button);
+    let in_use = match kind {
+        Popover::Color => custom.is_color(style.color, desk.palette()),
+        Popover::Width => custom.is_width(style.width),
+    };
+    if popover.editor_open || (in_use && kind == Popover::Width) {
+        painter.rect_filled(button, BUTTON_RADIUS, ACCENT.gamma_multiply(0.55 * alpha));
+    } else if popover.hovered_editor_button {
+        painter.rect_filled(button, BUTTON_RADIUS, HOVER.gamma_multiply(alpha));
+    }
+    match kind {
+        Popover::Color => {
+            if in_use && !popover.editor_open {
+                painter.circle_stroke(
+                    button.center(),
+                    12.5 * scale,
+                    Stroke::new(2.0, Color32::WHITE.gamma_multiply(alpha)),
+                );
+            }
+            picker::paint_hue_ring(painter, button.center(), 7.5 * scale, custom.color, alpha);
+        }
+        Popover::Width => {
+            picker::paint_slider_icon(painter, button.center(), scale, TEXT.gamma_multiply(alpha));
         }
     }
 }
@@ -1692,6 +2143,7 @@ fn paint_hint(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::annotation::{PALETTE, Palette};
     use egui::{Event, Key, Modifiers, PointerButton, RawInput, Rect, pos2, vec2};
 
     /// One overlay window over a desktop of two monitors (in global pixels):
@@ -1705,6 +2157,8 @@ mod tests {
         monitor: usize,
         time: f64,
         repaint_requested: bool,
+        /// The texts drawn in the last frame.
+        texts: Vec<String>,
     }
 
     fn monitors() -> Vec<Rect> {
@@ -1735,6 +2189,7 @@ mod tests {
                 monitor,
                 time: 0.0,
                 repaint_requested: false,
+                texts: Vec::new(),
             }
         }
 
@@ -1781,6 +2236,14 @@ mod tests {
                 .viewport_output
                 .values()
                 .any(|v| v.repaint_delay.is_zero());
+            self.texts = output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect();
             output.drop_without_applying_deltas();
             outcome
         }
@@ -1857,6 +2320,56 @@ mod tests {
     fn bar_button(button: BarButton) -> Pos2 {
         let sel = Rect::from_min_max(pos2(10., 60.), pos2(50., 90.));
         edit_bar(sel, screen()).rect(button).unwrap().center()
+    }
+
+    #[test]
+    fn corner_brackets_hug_each_corner_and_shrink_on_small_selections() {
+        let rect = Rect::from_min_max(pos2(100., 100.), pos2(400., 300.));
+        let brackets = corner_brackets(rect);
+        let corners = [
+            rect.left_top(),
+            rect.right_top(),
+            rect.right_bottom(),
+            rect.left_bottom(),
+        ];
+        for (bracket, corner) in brackets.iter().zip(corners) {
+            let (first, last) = (bracket[0], *bracket.last().unwrap());
+            // One arm along each edge, 18 points long.
+            assert_eq!(first.x, corner.x);
+            assert_eq!((first.y - corner.y).abs(), 18.0);
+            assert_eq!(last.y, corner.y);
+            assert_eq!((last.x - corner.x).abs(), 18.0);
+            assert!(bracket.iter().all(|p| rect.expand(0.01).contains(*p)));
+        }
+        let small = Rect::from_min_size(pos2(0., 0.), vec2(12., 30.));
+        let [top_left, ..] = corner_brackets(small);
+        assert_eq!(top_left.last().unwrap().x, 4.0);
+    }
+
+    #[test]
+    fn the_selection_size_is_shown_once() {
+        let mut h = Harness::new();
+        select(&mut h);
+        h.frame(vec![]);
+        let sizes: Vec<_> = h.texts.iter().filter(|t| t.contains('×')).collect();
+        assert_eq!(sizes, ["80 × 60"]);
+    }
+
+    #[test]
+    fn the_size_label_sits_above_the_selection_unless_there_is_no_room() {
+        let size = vec2(80., 22.);
+        let sel = Rect::from_min_max(pos2(100., 200.), pos2(300., 300.));
+        let label = size_label_rect(sel, size, screen(), None);
+        assert_eq!(label.left_bottom(), pos2(100., 192.));
+        // Against the top of the screen: inside the corner instead.
+        let top = Rect::from_min_max(pos2(100., 10.), pos2(300., 100.));
+        let label = size_label_rect(top, size, screen(), None);
+        assert!(top.contains_rect(label));
+        // Under the mode bar: inside too.
+        let bar = mode_bar_area(screen());
+        let under = Rect::from_min_max(pos2(bar.center().x, bar.bottom() + 20.), pos2(500., 380.));
+        let label = size_label_rect(under, size, screen(), Some(bar));
+        assert!(under.contains_rect(label) && !label.intersects(bar));
     }
 
     #[test]
@@ -1996,7 +2509,7 @@ mod tests {
         let c = bar_button(BarButton::Color);
         h.frame(click(c.x, c.y));
         let sel = Rect::from_min_max(pos2(10., 60.), pos2(50., 90.));
-        let layout = popover_layout(Popover::Color, &edit_bar(sel, screen()), screen());
+        let layout = popover_layout(Popover::Color, 8, &edit_bar(sel, screen()), screen(), false);
         let swatch = layout.items[4].center();
         h.frame(click(swatch.x, swatch.y));
         assert_eq!(h.desk.style().color, PALETTE[4]);
@@ -2007,16 +2520,189 @@ mod tests {
     }
 
     #[test]
+    fn the_color_popover_offers_the_users_palette() {
+        let mut h = Harness::new();
+        let (teal, pink) = (
+            Color32::from_rgb(20, 184, 166),
+            Color32::from_rgb(236, 72, 153),
+        );
+        h.desk
+            .set_palette(Palette::from_rgb(&[[20, 184, 166], [236, 72, 153]]).unwrap());
+        select(&mut h);
+        let c = bar_button(BarButton::Color);
+        h.frame(click(c.x, c.y));
+        let sel = Rect::from_min_max(pos2(10., 60.), pos2(50., 90.));
+        let layout = popover_layout(Popover::Color, 2, &edit_bar(sel, screen()), screen(), false);
+        assert_eq!(layout.items.len(), 2);
+        let second = layout.items[1].center();
+        h.frame(click(second.x, second.y));
+        assert_eq!(h.desk.style().color, pink);
+        assert_ne!(h.desk.style().color, teal);
+    }
+
+    #[test]
     fn the_width_popover_sets_the_width() {
         let mut h = Harness::new();
         select(&mut h);
         let c = bar_button(BarButton::Width);
         h.frame(click(c.x, c.y));
         let sel = Rect::from_min_max(pos2(10., 60.), pos2(50., 90.));
-        let layout = popover_layout(Popover::Width, &edit_bar(sel, screen()), screen());
+        let layout = popover_layout(Popover::Width, 8, &edit_bar(sel, screen()), screen(), false);
         let item = layout.items[2].center();
         h.frame(click(item.x, item.y));
         assert_eq!(h.desk.style().width, WIDTHS[2]);
+    }
+
+    /// Opens `kind`'s popover for the usual selection, then its detailed
+    /// editor, and returns the popover's layout with the editor open.
+    fn open_editor(h: &mut Harness, kind: Popover) -> PopoverLayout {
+        let c = bar_button(match kind {
+            Popover::Color => BarButton::Color,
+            Popover::Width => BarButton::Width,
+        });
+        h.frame(click(c.x, c.y));
+        let sel = Rect::from_min_max(pos2(10., 60.), pos2(50., 90.));
+        let bar = edit_bar(sel, screen());
+        let b = popover_layout(kind, 8, &bar, screen(), false)
+            .editor_button
+            .center();
+        h.frame(click(b.x, b.y));
+        // Let the popover finish growing.
+        let later = h.time + 1.0;
+        h.frame_at(later, vec![]);
+        popover_layout(kind, 8, &bar, screen(), true)
+    }
+
+    #[test]
+    fn the_color_picker_makes_one_custom_color_and_leaves_the_palette_alone() {
+        let mut h = Harness::new();
+        select(&mut h);
+        h.desk.set_color(PALETTE[3]);
+        let layout = open_editor(&mut h, Popover::Color);
+        assert_eq!(h.desk.custom().color, None);
+        assert_eq!(h.desk.style().color, PALETTE[3], "opening changes nothing");
+        let picker = crate::picker::color_layout(layout.editor.unwrap());
+        // Top left of the square is white; dragging down to its bottom is
+        // black, and the drawing color follows live.
+        let (white, black) = (picker.square.left_top(), picker.square.left_bottom());
+        h.frame(vec![
+            moved(white.x, white.y),
+            button(white.x, white.y, PointerButton::Primary, true),
+        ]);
+        assert_eq!(h.desk.custom().color, Some(Color32::WHITE));
+        h.frame(vec![moved(black.x, black.y)]);
+        assert_eq!(h.desk.style().color, Color32::BLACK);
+        h.frame(vec![button(
+            black.x,
+            black.y,
+            PointerButton::Primary,
+            false,
+        )]);
+        assert_eq!(h.desk.custom().color, Some(Color32::BLACK));
+        assert_eq!(h.desk.confirm(), Some(SELECTED), "the capture stays open");
+
+        // A built-in color, then the custom one again from its button.
+        let swatch = layout.items[1].center();
+        h.frame(click(swatch.x, swatch.y));
+        assert_eq!(h.desk.style().color, PALETTE[1]);
+        assert!(h.state.popover.is_none(), "a swatch closes the popover");
+        let c = bar_button(BarButton::Color);
+        h.frame(click(c.x, c.y));
+        let sel = Rect::from_min_max(pos2(10., 60.), pos2(50., 90.));
+        let closed = popover_layout(Popover::Color, 8, &edit_bar(sel, screen()), screen(), false);
+        let b = closed.editor_button.center();
+        h.frame(click(b.x, b.y));
+        assert_eq!(h.desk.style().color, Color32::BLACK);
+    }
+
+    #[test]
+    fn colors_made_in_the_picker_are_kept_and_reused() {
+        let mut h = Harness::new();
+        select(&mut h);
+        let layout = open_editor(&mut h, Popover::Color);
+        let picker = crate::picker::color_layout(layout.editor.unwrap());
+        assert_eq!(h.desk.custom().recent_colors().count(), 0);
+
+        // A drag adds only where it ended.
+        let (white, black) = (picker.square.left_top(), picker.square.left_bottom());
+        h.frame(vec![
+            moved(white.x, white.y),
+            button(white.x, white.y, PointerButton::Primary, true),
+        ]);
+        h.frame(vec![moved(black.x, black.y)]);
+        assert_eq!(h.desk.custom().recent_colors().count(), 0);
+        h.frame(vec![button(
+            black.x,
+            black.y,
+            PointerButton::Primary,
+            false,
+        )]);
+        h.frame(click(white.x, white.y));
+        let recent: Vec<_> = h.desk.custom().recent_colors().collect();
+        assert_eq!(recent, [Color32::WHITE, Color32::BLACK]);
+
+        // Clicking a recent color makes it the custom color.
+        let black = picker.recent[1].center();
+        h.frame(click(black.x, black.y));
+        assert_eq!(h.desk.custom().color, Some(Color32::BLACK));
+        assert_eq!(h.desk.style().color, Color32::BLACK);
+        let recent: Vec<_> = h.desk.custom().recent_colors().collect();
+        assert_eq!(recent, [Color32::BLACK, Color32::WHITE]);
+        // An empty cell does nothing.
+        let empty = picker.recent[5].center();
+        h.frame(click(empty.x, empty.y));
+        assert_eq!(h.desk.style().color, Color32::BLACK);
+    }
+
+    #[test]
+    fn the_width_slider_makes_one_custom_width() {
+        let mut h = Harness::new();
+        select(&mut h);
+        let layout = open_editor(&mut h, Popover::Width);
+        let slider = crate::picker::width_layout(layout.editor.unwrap());
+        let end = slider.track.right_center();
+        h.frame(click(end.x, end.y));
+        let max = crate::annotation::MAX_WIDTH;
+        assert_eq!(h.desk.custom().width, Some(max));
+        assert_eq!(h.desk.style().width, max);
+    }
+
+    #[test]
+    fn the_editor_button_closes_the_editor_and_escape_closes_it_first() {
+        let mut h = Harness::new();
+        select(&mut h);
+        let layout = open_editor(&mut h, Popover::Color);
+        assert!(h.state.editor.is_some());
+        let b = layout.editor_button.center();
+        h.frame(click(b.x, b.y));
+        assert!(h.state.editor.is_none() && h.state.popover.is_some());
+
+        open_editor(&mut h, Popover::Width);
+        assert_eq!(h.frame(vec![key(Key::Escape)]), None, "closes the editor");
+        assert!(h.state.editor.is_none() && h.state.popover.is_some());
+        assert_eq!(h.frame(vec![key(Key::Escape)]), None, "closes the popover");
+        assert!(h.state.popover.is_none());
+        assert_eq!(h.desk.confirm(), Some(SELECTED));
+    }
+
+    #[test]
+    fn typing_in_the_hex_field_changes_the_color_without_shortcuts() {
+        let mut h = Harness::new();
+        select(&mut h);
+        let layout = open_editor(&mut h, Popover::Color);
+        let picker = crate::picker::color_layout(layout.editor.unwrap());
+        let field = picker.field.center();
+        h.frame(click(field.x, field.y));
+        h.frame(vec![key(Key::E), Event::Text("e".into())]);
+        assert_eq!(h.desk.tool(), Tool::Move);
+        assert_eq!(h.desk.confirm(), Some(SELECTED));
+        h.frame(vec![key_with(Key::A, Modifiers::COMMAND)]);
+        h.frame(vec![Event::Text("14b8a6".into())]);
+        h.frame(vec![]);
+        let teal = Color32::from_rgb(0x14, 0xb8, 0xa6);
+        assert_eq!(h.desk.style().color, teal);
+        assert_eq!(h.desk.custom().color, Some(teal));
+        assert_eq!(h.desk.custom().recent_colors().next(), Some(teal));
     }
 
     #[test]

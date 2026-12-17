@@ -6,9 +6,12 @@
 //! headless.
 
 use crate::anim::{Tween, ease_in_out_cubic, progress};
-use crate::annotation::{Annotation, PALETTE, Shape as Drawn, Style, WIDTHS};
+use crate::annotation::{
+    Annotation, Custom, MANY_COLORS, MAX_COLORS, Palette, Shape as Drawn, Style, WIDTHS,
+};
 use crate::fonts::TEXT_FAMILY;
 use crate::overlay_ui::CaptureMode;
+use crate::picker::{self, Hsv};
 use egui::{
     Align2, Color32, CursorIcon, FontFamily, FontId, Id, Painter, Pos2, Rect, Response, Sense,
     Shape, Stroke, Vec2, lerp, pos2, vec2,
@@ -69,15 +72,17 @@ pub enum Section {
     General,
     Capture,
     Drawing,
+    Colors,
     Saving,
     About,
 }
 
 impl Section {
-    pub const ALL: [Section; 5] = [
+    pub const ALL: [Section; 6] = [
         Self::General,
         Self::Capture,
         Self::Drawing,
+        Self::Colors,
         Self::Saving,
         Self::About,
     ];
@@ -87,6 +92,7 @@ impl Section {
             Self::General => "General",
             Self::Capture => "Capture",
             Self::Drawing => "Drawing",
+            Self::Colors => "Colors",
             Self::Saving => "Saving",
             Self::About => "About",
         }
@@ -109,6 +115,10 @@ pub struct SettingsModel {
     pub save_dir_is_default: bool,
     pub copy_on_save: bool,
     pub version: String,
+    /// The custom color and width, and the recent colors.
+    pub custom: Custom,
+    /// The colors offered while drawing.
+    pub palette: Palette,
 }
 
 /// What the user asked for; the app applies it.
@@ -131,6 +141,18 @@ pub enum SettingsAction {
     DragWindow,
     /// Open a web page in the browser.
     OpenLink(&'static str),
+    /// Change the custom color (and draw with it).
+    SetCustomColor(Color32),
+    /// Change the custom width (and draw with it).
+    SetCustomWidth(f32),
+    /// Change palette color `index`.
+    SetPaletteColor(usize, Color32),
+    /// Add a color at the end of the palette.
+    AddPaletteColor(Color32),
+    /// Take palette color `index` out.
+    RemovePaletteColor(usize),
+    /// Back to the built-in palette.
+    ResetPalette,
 }
 
 /// The on/off settings.
@@ -164,13 +186,50 @@ pub enum Control {
     /// A calm "all good" line.
     Status(&'static str),
     StartMode(Option<CaptureMode>),
-    Colors(Color32),
-    Widths(f32),
+    /// The chosen color, the custom one, and the palette's.
+    Colors(Color32, Option<Color32>, Vec<Color32>),
+    /// The palette to edit: a grid of its colors, a tile to add one, and how
+    /// many there are (with a warning when that is a lot).
+    Palette(Vec<Color32>),
+    /// The built-in widths and the custom one; the chosen width.
+    Widths(f32, Option<f32>),
     /// A mock capture with a box and an arrow drawn in the given style; the
     /// row has no text and the preview takes its whole width.
     Preview(Style),
     /// A button that opens a web page.
     Link(&'static str, &'static str),
+}
+
+/// Space before the button that opens a color or width editor.
+const EDITOR_GAP: f32 = 12.0;
+/// The Drawing section's colors: cells this wide, at most this many on a
+/// line, lines this tall.
+const COLOR_CELL: f32 = 26.0;
+const COLORS_PER_LINE: usize = 12;
+const COLOR_LINE: f32 = 28.0;
+/// The Colors section's grid: tiles this big, this far apart, this many on
+/// a line; then a line saying how many colors there are.
+const TILE: f32 = 40.0;
+const TILE_GAP: f32 = 10.0;
+const TILE_COLUMNS: usize = 11;
+const PALETTE_STATUS: f32 = 44.0;
+const WARNING: Color32 = Color32::from_rgb(251, 191, 36);
+
+/// How many colors go on each line of the Drawing section's color row, and
+/// how many lines that takes.
+fn color_lines(count: usize) -> (usize, usize) {
+    let columns = count.clamp(1, COLORS_PER_LINE);
+    (columns, count.max(1).div_ceil(columns))
+}
+
+/// The tiles of the palette grid, with the add tile while there is room.
+fn tile_count(colors: usize) -> usize {
+    colors + usize::from(colors < MAX_COLORS)
+}
+
+fn palette_height(colors: usize) -> f32 {
+    let lines = tile_count(colors).div_ceil(TILE_COLUMNS) as f32;
+    lines * TILE + (lines - 1.0) * TILE_GAP + PALETTE_STATUS
 }
 
 const START_MODES: [&str; 4] = ["Last used", "Area", "Screen", "All screens"];
@@ -184,8 +243,15 @@ impl Control {
             Self::Buttons(buttons) => vec2(buttons.len() as f32 * BUTTON_WIDTH, 32.0),
             Self::Status(_) => vec2(140.0, 24.0),
             Self::StartMode(_) => vec2(START_MODES.len() as f32 * 84.0, 34.0),
-            Self::Colors(_) => vec2(PALETTE.len() as f32 * 30.0, 30.0),
-            Self::Widths(_) => vec2(WIDTHS.len() as f32 * 48.0, 32.0),
+            Self::Colors(_, _, colors) => {
+                let (columns, lines) = color_lines(colors.len());
+                vec2(
+                    columns as f32 * COLOR_CELL + EDITOR_GAP + 30.0,
+                    lines as f32 * COLOR_LINE,
+                )
+            }
+            Self::Palette(colors) => vec2(row_width, palette_height(colors.len())),
+            Self::Widths(..) => vec2(WIDTHS.len() as f32 * 48.0 + EDITOR_GAP + 40.0, 32.0),
             Self::Preview(_) => vec2(row_width, PREVIEW_HEIGHT - 20.0),
         }
     }
@@ -193,6 +259,7 @@ impl Control {
     fn row_height(&self) -> f32 {
         match self {
             Self::Preview(_) => PREVIEW_HEIGHT,
+            Self::Palette(colors) => palette_height(colors.len()) + 16.0,
             _ => ROW_HEIGHT,
         }
     }
@@ -250,14 +317,37 @@ pub fn rows(section: Section, model: &SettingsModel) -> Vec<Row> {
             ),
         ],
         Section::Drawing => vec![
-            row("Color", "", Control::Colors(model.style.color)),
-            row("Width", "", Control::Widths(model.style.width)),
+            row(
+                "Color",
+                "Your palette, then a color of your own.",
+                Control::Colors(
+                    model.style.color,
+                    model.custom.color,
+                    model.palette.colors().to_vec(),
+                ),
+            ),
+            row(
+                "Width",
+                "Pick one, or change it with the slider.",
+                Control::Widths(model.style.width, model.custom.width),
+            ),
             row(
                 "Remember last used",
                 "Start where your last capture left off.",
                 Control::Switch(Switch::RememberStyle, model.remember_style),
             ),
             row("", "", Control::Preview(model.style)),
+        ],
+        Section::Colors => vec![
+            row("", "", Control::Palette(model.palette.colors().to_vec())),
+            row(
+                "Reset colors",
+                "Back to the 8 colors printaí comes with.",
+                Control::Buttons(vec![(
+                    "Reset",
+                    (model.palette != Palette::default()).then_some(SettingsAction::ResetPalette),
+                )]),
+            ),
         ],
         Section::Saving => vec![
             row(
@@ -330,7 +420,7 @@ pub fn segments(rect: Rect, n: usize) -> Vec<Rect> {
 }
 
 /// The sidebar's items, indexed by `Section as usize`.
-pub fn sidebar(screen: Rect) -> [(Section, Rect); 5] {
+pub fn sidebar(screen: Rect) -> [(Section, Rect); 6] {
     Section::ALL.map(|section| {
         // The first label sits level with the section heading.
         let top = screen.top() + TITLE_HEIGHT + 28.0;
@@ -381,6 +471,78 @@ pub struct SettingsState {
     mark: Tween<f32>,
     /// When the shown section last changed, for its fade-in.
     shown_at: Option<f64>,
+    /// The custom color or width being changed, from its button.
+    editor: Option<Editor>,
+}
+
+/// An open color or width editor.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Editor {
+    draft: Draft,
+    /// The button that opened it; the editor floats under it.
+    button: Rect,
+    /// The row of colors or widths and that button: pressing there keeps
+    /// it open.
+    row: Rect,
+}
+
+/// The custom color or width, or a palette color, being changed: what the
+/// editor shows until it is applied. `touched` once the user changed it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Draft {
+    Color {
+        target: ColorTarget,
+        hsv: Hsv,
+        touched: bool,
+    },
+    Width {
+        width: f32,
+        touched: bool,
+    },
+}
+
+/// Which color the color picker changes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ColorTarget {
+    Custom,
+    Palette(usize),
+}
+
+impl Draft {
+    /// `model` as it will be once the draft is applied.
+    fn apply(self, model: &SettingsModel) -> SettingsModel {
+        let mut model = model.clone();
+        match self {
+            Self::Color {
+                target: ColorTarget::Custom,
+                hsv,
+                touched: true,
+            } => {
+                model.custom.set_color(hsv.to_color());
+                model.style.color = hsv.to_color();
+            }
+            Self::Color {
+                target: ColorTarget::Palette(index),
+                hsv,
+                touched: true,
+            } => {
+                let old = model.palette.colors().get(index).copied();
+                model.palette.set(index, hsv.to_color());
+                if old == Some(model.style.color) {
+                    model.style.color = hsv.to_color();
+                }
+            }
+            Self::Width {
+                width,
+                touched: true,
+            } => {
+                model.custom.set_width(width);
+                model.style.width = model.custom.width.unwrap_or(width);
+            }
+            _ => {}
+        }
+        model
+    }
 }
 
 impl Default for SettingsState {
@@ -389,6 +551,7 @@ impl Default for SettingsState {
             section: Section::General,
             mark: Tween::new(0.0).with_easing(ease_in_out_cubic),
             shown_at: None,
+            editor: None,
         }
     }
 }
@@ -403,6 +566,7 @@ impl SettingsState {
             self.section = section;
             self.mark.set(section as usize as f32, now, MARK_TIME);
             self.shown_at = Some(now);
+            self.editor = None;
         }
     }
 }
@@ -447,6 +611,11 @@ pub fn settings_ui(
         );
     }
 
+    // While the custom color or width is being changed, everything shows
+    // the draft.
+    let model = &state
+        .editor
+        .map_or_else(|| model.clone(), |editor| editor.draft.apply(model));
     let rows = rows(state.section, model);
     let layouts = layout(screen, &rows);
     for (i, (row, at)) in rows.iter().zip(&layouts).enumerate() {
@@ -459,7 +628,16 @@ pub fn settings_ui(
         }
         let id = Id::unique(("settings", state.section as usize, i));
         paint_row_text(&content, row, at, shift);
-        if let Some(action) = control_ui(ui, &content, id, &row.control, at.control, shift, now) {
+        if let Some(action) = control_ui(
+            ui,
+            &content,
+            id,
+            &row.control,
+            at.control,
+            shift,
+            now,
+            &mut state.editor,
+        ) {
             actions.push(action);
         }
     }
@@ -476,10 +654,377 @@ pub fn settings_ui(
         );
     }
 
+    actions.extend(custom_editor_ui(ui, state, screen, model));
+
     if fade < 1.0 || state.mark.is_animating(now) {
         ui.ctx().request_repaint();
     }
     actions
+}
+
+/// The color picker or width slider over the drawing section, opened by the
+/// button after the built-in ones; it changes the custom one. Changes show at once
+/// and are applied when the pointer lets go (or a valid hex code is typed).
+/// A press outside it and its row, or Esc, closes it.
+fn custom_editor_ui(
+    ui: &mut egui::Ui,
+    state: &mut SettingsState,
+    screen: Rect,
+    model: &SettingsModel,
+) -> Option<SettingsAction> {
+    let ink = model.style.color;
+    let editor = state.editor?;
+    let height = match editor.draft {
+        Draft::Color { .. } => picker::COLOR_HEIGHT,
+        Draft::Width { .. } => picker::WIDTH_HEIGHT,
+    };
+    let (panel, area) = picker::floating(editor.button, height, screen);
+    let pressed_outside = ui.input(|i| {
+        i.pointer.any_pressed()
+            && i.pointer
+                .press_origin()
+                .is_some_and(|p| !panel.contains(p) && !editor.row.contains(p))
+    });
+    if pressed_outside || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        state.editor = None;
+        return None;
+    }
+
+    let painter = ui.painter().clone();
+    painter.add(
+        egui::epaint::Shadow {
+            offset: [0, 10],
+            blur: 30,
+            spread: 0,
+            color: Color32::from_black_alpha(140),
+        }
+        .as_shape(panel, 12),
+    );
+    painter.rect(
+        panel,
+        12.0,
+        SURFACE,
+        Stroke::new(1.0, SURFACE_HOVER),
+        egui::StrokeKind::Inside,
+    );
+    // Swallows clicks on the panel, so nothing under it reacts.
+    ui.interact(panel, Id::unique("custom-panel"), Sense::click());
+
+    let grab = |ui: &egui::Ui, rect: Rect, key: &str| {
+        let response = ui
+            .interact(rect, Id::unique(("custom", key)), Sense::click_and_drag())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        let at = (response.is_pointer_button_down_on() || response.clicked())
+            .then(|| response.interact_pointer_pos())
+            .flatten();
+        (at, response.clicked() || response.drag_stopped())
+    };
+    let reopen = |draft| Some(Editor { draft, ..editor });
+    match editor.draft {
+        Draft::Color {
+            target,
+            mut hsv,
+            touched,
+        } => {
+            let layout = picker::color_layout(area);
+            let (on_square, done_square) = grab(ui, layout.square, "square");
+            let (on_hue, done_hue) = grab(ui, layout.hue.expand(4.0), "hue");
+            if let Some(p) = on_square {
+                (hsv.s, hsv.v) = picker::sv_at(layout.square, p);
+            }
+            if let Some(p) = on_hue {
+                hsv.h = picker::hue_at(layout.hue, p);
+            }
+            // A recent color, clicked, is used as it is.
+            let mut hovered = None;
+            let mut picked_recent = false;
+            for (i, (cell, color)) in layout.recent.iter().zip(model.custom.recent).enumerate() {
+                let Some(color) = color else { continue };
+                let response = clickable(ui, Id::unique(("custom-recent", i)), *cell);
+                if response.hovered() {
+                    hovered = Some(i);
+                }
+                if response.clicked() {
+                    hsv = Hsv::from_color(color);
+                    picked_recent = true;
+                }
+            }
+            let recent = picker::RecentView {
+                colors: model.custom.recent,
+                hovered,
+            };
+            picker::paint_color(&painter, &layout, hsv, recent, 1.0);
+            let mut apply = done_square || done_hue || picked_recent;
+            if let Some(color) = picker::hex_field(
+                ui,
+                layout.field,
+                Id::unique("settings-hex"),
+                hsv.to_color(),
+                1.0,
+            ) {
+                hsv = Hsv::from_color(color);
+                apply = true;
+            }
+            let touched = touched || apply || on_square.is_some() || on_hue.is_some();
+            state.editor = reopen(Draft::Color {
+                target,
+                hsv,
+                touched,
+            });
+            let color = hsv.to_color();
+            apply.then_some(match target {
+                ColorTarget::Custom => SettingsAction::SetCustomColor(color),
+                ColorTarget::Palette(index) => SettingsAction::SetPaletteColor(index, color),
+            })
+        }
+        Draft::Width { mut width, touched } => {
+            let layout = picker::width_layout(area);
+            let (on_track, done) = grab(ui, layout.track.expand2(vec2(8.0, 4.0)), "track");
+            if let Some(p) = on_track {
+                width = picker::width_at(layout.track, p);
+            }
+            picker::paint_width(
+                &painter,
+                &layout,
+                width,
+                ink,
+                ui.ctx().pixels_per_point(),
+                1.0,
+            );
+            let touched = touched || done || on_track.is_some();
+            state.editor = reopen(Draft::Width { width, touched });
+            done.then_some(SettingsAction::SetCustomWidth(width))
+        }
+    }
+}
+
+/// The Drawing section's color row: `count` cells in lines of up to
+/// `COLORS_PER_LINE`, then the custom color's button, centered on the right.
+pub fn color_cells(rect: Rect, count: usize) -> (Vec<Rect>, Rect) {
+    let (columns, _) = color_lines(count);
+    let button =
+        Rect::from_center_size(pos2(rect.right() - 15.0, rect.center().y), vec2(30.0, 30.0));
+    let cells = (0..count)
+        .map(|i| {
+            let (line, column) = (i / columns, i % columns);
+            Rect::from_min_size(
+                pos2(
+                    rect.left() + column as f32 * COLOR_CELL,
+                    rect.top() + line as f32 * COLOR_LINE,
+                ),
+                vec2(COLOR_CELL, COLOR_LINE),
+            )
+        })
+        .collect();
+    (cells, button)
+}
+
+/// The Colors section's grid: a tile per color, then the add tile while
+/// there is room, `TILE_COLUMNS` to a line; and the line under them.
+pub struct PaletteGrid {
+    pub tiles: Vec<Rect>,
+    pub add: Option<Rect>,
+    pub status: Rect,
+}
+
+pub fn palette_grid(rect: Rect, colors: usize) -> PaletteGrid {
+    let tile = |i: usize| {
+        let (line, column) = (i / TILE_COLUMNS, i % TILE_COLUMNS);
+        Rect::from_min_size(
+            pos2(
+                rect.left() + column as f32 * (TILE + TILE_GAP),
+                rect.top() + line as f32 * (TILE + TILE_GAP),
+            ),
+            vec2(TILE, TILE),
+        )
+    };
+    let tiles: Vec<Rect> = (0..colors).map(tile).collect();
+    let add = (colors < MAX_COLORS).then(|| tile(colors));
+    let status = Rect::from_min_max(
+        pos2(rect.left(), rect.bottom() - PALETTE_STATUS + 12.0),
+        rect.max,
+    );
+    PaletteGrid { tiles, add, status }
+}
+
+/// A new color for the palette: hues spread out by the golden ratio, so
+/// colors added one after another differ.
+fn new_palette_color(count: usize) -> Hsv {
+    Hsv {
+        h: (count as f32 * 0.618_034).fract(),
+        s: 0.7,
+        v: 0.95,
+    }
+}
+
+/// The palette editor: clicking a tile opens the color picker on it, its
+/// corner badge takes it out, the last tile adds a color.
+fn palette_ui(
+    ui: &egui::Ui,
+    painter: &Painter,
+    id: Id,
+    colors: &[Color32],
+    rect: Rect,
+    shift: Vec2,
+    editor: &mut Option<Editor>,
+) -> Option<SettingsAction> {
+    let grid = palette_grid(rect, colors.len());
+    let editing = match editor {
+        Some(Editor {
+            draft:
+                Draft::Color {
+                    target: ColorTarget::Palette(index),
+                    ..
+                },
+            ..
+        }) => Some(*index),
+        _ => None,
+    };
+    let can_remove = colors.len() > 1;
+    let mut action = None;
+    for (i, (color, tile)) in colors.iter().zip(&grid.tiles).enumerate() {
+        let id = id.with(i);
+        let response = clickable(ui, id, *tile);
+        let badge = Rect::from_center_size(tile.right_top() + vec2(-3.0, 3.0), vec2(18.0, 18.0));
+        let remove = can_remove.then(|| clickable(ui, id.with("remove"), badge));
+        let over_badge = remove.as_ref().is_some_and(Response::hovered);
+        let t = hover(ui, id, &response).max(f32::from(u8::from(over_badge)));
+        let drawn = tile.translate(shift).expand(1.5 * t);
+        if editing == Some(i) {
+            painter.rect_stroke(
+                drawn.expand(3.0),
+                12.0,
+                Stroke::new(2.0, ACCENT),
+                egui::StrokeKind::Outside,
+            );
+        }
+        painter.rect_filled(drawn, 10.0, *color);
+        painter.rect_stroke(
+            drawn,
+            10.0,
+            Stroke::new(1.0, Color32::from_white_alpha(28)),
+            egui::StrokeKind::Inside,
+        );
+        if let Some(remove) = remove {
+            if t > 0.0 {
+                let c = badge.center() + shift;
+                let fill = if over_badge {
+                    CLOSE_HOVER
+                } else {
+                    SURFACE_HOVER
+                };
+                painter.circle_filled(c, 9.0, fill.gamma_multiply(t));
+                let ink = Stroke::new(1.5, TEXT.gamma_multiply(t));
+                let arm = 3.5;
+                painter.line_segment([c - vec2(arm, arm), c + vec2(arm, arm)], ink);
+                painter.line_segment([c + vec2(-arm, arm), c + vec2(arm, -arm)], ink);
+            }
+            if remove.clicked() {
+                action = Some(SettingsAction::RemovePaletteColor(i));
+                *editor = None;
+                continue;
+            }
+        }
+        if response.clicked() {
+            *editor = (editing != Some(i)).then(|| Editor {
+                draft: Draft::Color {
+                    target: ColorTarget::Palette(i),
+                    hsv: Hsv::from_color(*color),
+                    touched: false,
+                },
+                button: *tile,
+                row: rect,
+            });
+        }
+    }
+    if let Some(add) = grid.add {
+        let id = id.with("add");
+        let response = clickable(ui, id, add);
+        let t = hover(ui, id, &response);
+        let drawn = add.translate(shift);
+        painter.rect(
+            drawn,
+            10.0,
+            lerp_color(BACKGROUND, SURFACE_HOVER, t),
+            Stroke::new(1.5, lerp_color(SURFACE_HOVER, TEXT_MUTED, t)),
+            egui::StrokeKind::Inside,
+        );
+        let ink = Stroke::new(2.0, lerp_color(TEXT_MUTED, TEXT, t));
+        let c = drawn.center();
+        painter.line_segment([c - vec2(7.0, 0.0), c + vec2(7.0, 0.0)], ink);
+        painter.line_segment([c - vec2(0.0, 7.0), c + vec2(0.0, 7.0)], ink);
+        if response.clicked() {
+            let hsv = new_palette_color(colors.len());
+            action = Some(SettingsAction::AddPaletteColor(hsv.to_color()));
+            *editor = Some(Editor {
+                draft: Draft::Color {
+                    target: ColorTarget::Palette(colors.len()),
+                    hsv,
+                    touched: false,
+                },
+                button: add,
+                row: rect,
+            });
+        }
+    }
+
+    // How many there are; a warning once that crowds the capture's menu.
+    let status = grid.status.translate(shift);
+    let (text, color) = if colors.len() > MANY_COLORS {
+        (
+            format!(
+                "{} colors. More than {MANY_COLORS} make the color menu so wide it may not fit \
+                 beside small selections or on small screens.",
+                colors.len()
+            ),
+            WARNING,
+        )
+    } else {
+        (
+            format!(
+                "{} of up to {MAX_COLORS} colors. Click one to change it.",
+                colors.len()
+            ),
+            TEXT_MUTED,
+        )
+    };
+    let galley = painter.layout(text, FontId::proportional(12.5), color, status.width());
+    painter.galley(status.left_top(), galley, color);
+    action
+}
+
+/// Splits a row of colors or widths into `count` equal cells and, after a
+/// gap, a button
+/// `button_width` wide.
+pub fn preset_cells(rect: Rect, count: usize, button_width: f32) -> (Vec<Rect>, Rect) {
+    let button = Rect::from_min_max(pos2(rect.right() - button_width, rect.top()), rect.max);
+    let cells = Rect::from_min_max(rect.min, pos2(button.left() - EDITOR_GAP, rect.bottom()));
+    (segments(cells, count), button)
+}
+
+/// The button that opens a color or width editor: a rounded square with
+/// `icon` drawn at its center, accent-filled while its editor is open.
+#[allow(clippy::too_many_arguments)]
+fn editor_button(
+    ui: &egui::Ui,
+    painter: &Painter,
+    id: Id,
+    rect: Rect,
+    shift: Vec2,
+    open: bool,
+    icon: impl FnOnce(&Painter, Pos2, Color32),
+) -> Response {
+    let response = clickable(ui, id, rect);
+    let t = hover(ui, id, &response);
+    let on = ui
+        .ctx()
+        .animate_bool_with_time(id.with("open"), open, CHOICE_TIME);
+    let drawn = rect.translate(shift);
+    let rest = lerp_color(SURFACE, SURFACE_HOVER, t);
+    painter.rect_filled(drawn, 8.0, lerp_color(rest, ACCENT, on));
+    let ink = lerp_color(TEXT_MUTED, Color32::WHITE, on.max(t));
+    icon(painter, drawn.center(), ink);
+    response
 }
 
 fn clickable(ui: &egui::Ui, id: Id, rect: Rect) -> Response {
@@ -693,7 +1238,10 @@ fn paint_button(painter: &Painter, rect: Rect, label: &str, fill: Color32, hover
 }
 
 /// Draws one control and handles its clicks; `rect` is where it is hit, the
-/// drawing is moved by `shift` while the section fades in.
+/// drawing is moved by `shift` while the section fades in. The button after
+/// the built-in colors or widths holds the custom one and opens or closes
+/// its `editor`.
+#[allow(clippy::too_many_arguments)]
 fn control_ui(
     ui: &egui::Ui,
     painter: &Painter,
@@ -702,6 +1250,7 @@ fn control_ui(
     rect: Rect,
     shift: Vec2,
     now: f64,
+    editor: &mut Option<Editor>,
 ) -> Option<SettingsAction> {
     let drawn = rect.translate(shift);
     match control {
@@ -838,13 +1387,10 @@ fn control_ui(
             }
             clicked
         }
-        Control::Colors(current) => {
+        Control::Colors(current, custom, colors) => {
+            let (cells, button) = color_cells(rect, colors.len());
             let mut clicked = None;
-            for (i, (color, cell)) in PALETTE
-                .iter()
-                .zip(segments(rect, PALETTE.len()))
-                .enumerate()
-            {
+            for (i, (color, cell)) in colors.iter().zip(cells).enumerate() {
                 let id = id.with(i);
                 let response = clickable(ui, id, cell);
                 let t = hover(ui, id, &response);
@@ -855,7 +1401,7 @@ fn control_ui(
                 );
                 let c = cell.center() + shift;
                 if chosen > 0.0 {
-                    painter.circle_stroke(c, 12.5, Stroke::new(1.5, TEXT.gamma_multiply(chosen)));
+                    painter.circle_stroke(c, 12.0, Stroke::new(1.5, TEXT.gamma_multiply(chosen)));
                 }
                 let r = 8.5 + 1.0 * t - 1.0 * chosen;
                 painter.circle_filled(c, r, *color);
@@ -863,14 +1409,52 @@ fn control_ui(
                 painter.circle_stroke(c, r, Stroke::new(1.0, Color32::from_white_alpha(28)));
                 if response.clicked() {
                     clicked = Some(SettingsAction::SetColor(*color));
+                    *editor = None;
+                }
+            }
+            let open = matches!(
+                editor,
+                Some(Editor {
+                    draft: Draft::Color {
+                        target: ColorTarget::Custom,
+                        ..
+                    },
+                    ..
+                })
+            );
+            let in_use = *custom == Some(*current) && !colors.contains(current);
+            let response = editor_button(
+                ui,
+                painter,
+                id.with("editor"),
+                button,
+                shift,
+                open || in_use,
+                |p, c, _| picker::paint_hue_ring(p, c, 8.0, *custom, 1.0),
+            );
+            if response.clicked() {
+                *editor = (!open).then(|| Editor {
+                    draft: Draft::Color {
+                        target: ColorTarget::Custom,
+                        hsv: Hsv::from_color(custom.unwrap_or(*current)),
+                        touched: false,
+                    },
+                    button,
+                    row: rect,
+                });
+                // Opening it draws with the custom color, if there is one.
+                if !open && let Some(color) = custom {
+                    clicked = Some(SettingsAction::SetColor(*color));
                 }
             }
             clicked
         }
-        Control::Widths(current) => {
+        Control::Palette(colors) => palette_ui(ui, painter, id, colors, rect, shift, editor),
+        Control::Widths(current, custom) => {
             let ppp = ui.ctx().pixels_per_point();
+            let (cells, button) = preset_cells(rect, WIDTHS.len(), 40.0);
             let mut clicked = None;
-            for (i, (width, cell)) in WIDTHS.iter().zip(segments(rect, WIDTHS.len())).enumerate() {
+            for (i, (width, cell)) in WIDTHS.iter().zip(cells).enumerate() {
                 let id = id.with(i);
                 let button = cell.shrink2(vec2(3.0, 0.0));
                 let response = clickable(ui, id, button);
@@ -884,7 +1468,7 @@ fn control_ui(
                 let rest = lerp_color(SURFACE, SURFACE_HOVER, t);
                 painter.rect_filled(drawn, 8.0, lerp_color(rest, ACCENT, chosen));
                 let stroke = Stroke::new(
-                    (width / ppp).max(1.0),
+                    (width / ppp).clamp(1.0, 14.0),
                     lerp_color(TEXT_MUTED, Color32::WHITE, chosen.max(t)),
                 );
                 let half = 10.0;
@@ -896,6 +1480,37 @@ fn control_ui(
                     stroke,
                 );
                 if response.clicked() {
+                    clicked = Some(SettingsAction::SetWidth(*width));
+                    *editor = None;
+                }
+            }
+            let open = matches!(
+                editor,
+                Some(Editor {
+                    draft: Draft::Width { .. },
+                    ..
+                })
+            );
+            let in_use = *custom == Some(*current) && !WIDTHS.contains(current);
+            let response = editor_button(
+                ui,
+                painter,
+                id.with("editor"),
+                button,
+                shift,
+                open || in_use,
+                |p, c, ink| picker::paint_slider_icon(p, c, 1.0, ink),
+            );
+            if response.clicked() {
+                *editor = (!open).then(|| Editor {
+                    draft: Draft::Width {
+                        width: custom.unwrap_or(*current),
+                        touched: false,
+                    },
+                    button,
+                    row: rect,
+                });
+                if !open && let Some(width) = custom {
                     clicked = Some(SettingsAction::SetWidth(*width));
                 }
             }
@@ -1071,7 +1686,7 @@ fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::annotation::{PALETTE, Style, WIDTHS};
+    use crate::annotation::{Custom, MAX_WIDTH, PALETTE, Style, WIDTHS};
     use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
 
     fn model() -> SettingsModel {
@@ -1086,6 +1701,8 @@ mod tests {
             save_dir_is_default: true,
             copy_on_save: false,
             version: "1.2.3".into(),
+            custom: Custom::default(),
+            palette: Palette::default(),
         }
     }
 
@@ -1094,6 +1711,8 @@ mod tests {
         state: SettingsState,
         model: SettingsModel,
         time: f64,
+        /// The texts drawn in the last frame.
+        texts: Vec<String>,
     }
 
     impl Harness {
@@ -1105,6 +1724,7 @@ mod tests {
                 state: SettingsState::default(),
                 model: model(),
                 time: 1.0,
+                texts: Vec::new(),
             }
         }
 
@@ -1118,9 +1738,18 @@ mod tests {
             };
             let mut actions = Vec::new();
             let (state, model, now) = (&mut self.state, &self.model, self.time);
-            self.ctx
-                .run_ui(input, |ui| actions = settings_ui(ui, state, model, now))
-                .drop_without_applying_deltas();
+            let output = self
+                .ctx
+                .run_ui(input, |ui| actions = settings_ui(ui, state, model, now));
+            self.texts = output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect();
+            output.drop_without_applying_deltas();
             actions
         }
 
@@ -1129,6 +1758,19 @@ mod tests {
             let button = |pressed| Event::PointerButton {
                 pos: at,
                 button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            let mut actions = self.frame(vec![button(true)]);
+            actions.extend(self.frame(vec![button(false)]));
+            actions
+        }
+
+        fn right_click(&mut self, at: Pos2) -> Vec<SettingsAction> {
+            self.frame(vec![Event::PointerMoved(at)]);
+            let button = |pressed| Event::PointerButton {
+                pos: at,
+                button: PointerButton::Secondary,
                 pressed,
                 modifiers: Modifiers::NONE,
             };
@@ -1200,16 +1842,178 @@ mod tests {
     fn drawing_defaults_pick_a_color_and_a_width() {
         let mut h = Harness::new();
         h.open(Section::Drawing);
-        let colors = segments(h.control(0), PALETTE.len());
+        let (colors, _) = color_cells(h.control(0), PALETTE.len());
         assert_eq!(
             h.click(colors[4].center()),
             vec![SettingsAction::SetColor(PALETTE[4])]
         );
-        let widths = segments(h.control(1), WIDTHS.len());
+        let (widths, _) = preset_cells(h.control(1), WIDTHS.len(), 40.0);
         assert_eq!(
             h.click(widths[2].center()),
             vec![SettingsAction::SetWidth(WIDTHS[2])]
         );
+    }
+
+    fn color_picker(h: &Harness) -> (Rect, crate::picker::ColorLayout) {
+        let (_, button) = color_cells(h.control(0), PALETTE.len());
+        let (_, area) = crate::picker::floating(button, crate::picker::COLOR_HEIGHT, screen());
+        (button, crate::picker::color_layout(area))
+    }
+
+    #[test]
+    fn the_color_picker_button_makes_the_custom_color() {
+        let mut h = Harness::new();
+        h.open(Section::Drawing);
+        let (button, picker) = color_picker(&h);
+        // No custom color yet: opening changes nothing.
+        assert_eq!(h.click(button.center()), vec![]);
+        assert_eq!(
+            h.click(picker.square.left_top()),
+            vec![SettingsAction::SetCustomColor(egui::Color32::WHITE)]
+        );
+        // The button again, or a click away, closes it.
+        assert_eq!(h.click(button.center()), vec![]);
+        assert_eq!(h.click(picker.square.left_top()), vec![]);
+        h.click(button.center());
+        assert_eq!(h.click(pos2(300., 560.)), vec![]);
+        assert_eq!(h.click(picker.square.left_top()), vec![]);
+    }
+
+    #[test]
+    fn the_custom_color_button_draws_with_it_and_swatches_stay_built_in() {
+        let mut h = Harness::new();
+        let teal = egui::Color32::from_rgb(20, 184, 166);
+        h.model.custom.set_color(teal);
+        h.open(Section::Drawing);
+        let (button, _) = color_picker(&h);
+        assert_eq!(
+            h.click(button.center()),
+            vec![SettingsAction::SetColor(teal)]
+        );
+        let (swatches, _) = color_cells(h.control(0), PALETTE.len());
+        assert_eq!(
+            h.click(swatches[5].center()),
+            vec![SettingsAction::SetColor(PALETTE[5])]
+        );
+    }
+
+    #[test]
+    fn a_recent_color_in_the_picker_becomes_the_custom_color() {
+        let mut h = Harness::new();
+        let teal = egui::Color32::from_rgb(20, 184, 166);
+        h.model.custom.remember(teal);
+        h.open(Section::Drawing);
+        let (button, picker) = color_picker(&h);
+        h.click(button.center());
+        assert_eq!(
+            h.click(picker.recent[0].center()),
+            vec![SettingsAction::SetCustomColor(teal)]
+        );
+        assert_eq!(h.click(picker.recent[1].center()), vec![]);
+    }
+
+    fn palette_picker(tile: Rect) -> crate::picker::ColorLayout {
+        let (_, area) = crate::picker::floating(tile, crate::picker::COLOR_HEIGHT, screen());
+        crate::picker::color_layout(area)
+    }
+
+    #[test]
+    fn the_drawing_colors_follow_the_palette() {
+        let mut h = Harness::new();
+        let pink = egui::Color32::from_rgb(236, 72, 153);
+        h.model.palette = Palette::from_rgb(&[[20, 184, 166], [236, 72, 153]]).unwrap();
+        h.open(Section::Drawing);
+        let (cells, _) = color_cells(h.control(0), 2);
+        assert_eq!(
+            h.click(cells[1].center()),
+            vec![SettingsAction::SetColor(pink)]
+        );
+        // Many colors go on two lines, still beside the row's text.
+        h.model.palette = Palette::from_rgb(&[[9, 9, 9]; 20]).unwrap();
+        let control = h.control(0);
+        let (cells, button) = color_cells(control, 20);
+        assert_eq!(cells[12].top(), cells[0].bottom());
+        assert!(control.contains_rect(cells[19]) && control.contains(button.center()));
+    }
+
+    #[test]
+    fn a_palette_color_is_changed_with_the_picker() {
+        let mut h = Harness::new();
+        h.open(Section::Colors);
+        let grid = palette_grid(h.control(0), PALETTE.len());
+        assert_eq!(h.click(grid.tiles[2].center()), vec![]);
+        let picker = palette_picker(grid.tiles[2]);
+        assert_eq!(
+            h.click(picker.square.left_top()),
+            vec![SettingsAction::SetPaletteColor(2, egui::Color32::WHITE)]
+        );
+    }
+
+    #[test]
+    fn palette_colors_are_added_and_removed() {
+        let mut h = Harness::new();
+        h.open(Section::Colors);
+        let grid = palette_grid(h.control(0), PALETTE.len());
+        let added = h.click(grid.add.unwrap().center());
+        assert!(matches!(added[..], [SettingsAction::AddPaletteColor(_)]));
+        // The badge shows on hover, in the tile's corner.
+        let badge = grid.tiles[4].right_top() + vec2(-3.0, 3.0);
+        assert_eq!(h.click(badge), vec![SettingsAction::RemovePaletteColor(4)]);
+        // The last color can't go.
+        h.model.palette = Palette::from_rgb(&[[1, 2, 3]]).unwrap();
+        let grid = palette_grid(h.control(0), 1);
+        let badge = grid.tiles[0].right_top() + vec2(-3.0, 3.0);
+        assert!(
+            !h.click(badge)
+                .contains(&SettingsAction::RemovePaletteColor(0))
+        );
+    }
+
+    #[test]
+    fn a_full_palette_has_no_add_tile_and_warns_when_crowded() {
+        let mut h = Harness::new();
+        h.open(Section::Colors);
+        h.frame(vec![]);
+        assert!(h.texts.iter().any(|t| t.starts_with("8 of up to 24")));
+        h.model.palette = Palette::from_rgb(&[[9, 9, 9]; 13]).unwrap();
+        h.frame(vec![]);
+        assert!(h.texts.iter().any(|t| t.contains("may not fit")));
+        assert!(palette_grid(h.control(0), 24).add.is_none());
+        assert!(palette_grid(h.control(0), 23).add.is_some());
+    }
+
+    #[test]
+    fn the_palette_resets_only_when_changed() {
+        let mut h = Harness::new();
+        h.open(Section::Colors);
+        let reset = segments(h.control(1), 1)[0].center();
+        assert_eq!(h.click(reset), vec![]);
+        h.model.palette = Palette::from_rgb(&[[1, 2, 3]]).unwrap();
+        let reset = segments(h.control(1), 1)[0].center();
+        assert_eq!(h.click(reset), vec![SettingsAction::ResetPalette]);
+    }
+
+    #[test]
+    fn the_width_slider_button_makes_the_custom_width() {
+        let mut h = Harness::new();
+        h.open(Section::Drawing);
+        let (_, button) = preset_cells(h.control(1), WIDTHS.len(), 40.0);
+        h.click(button.center());
+        let (_, area) = crate::picker::floating(button, crate::picker::WIDTH_HEIGHT, screen());
+        let slider = crate::picker::width_layout(area);
+        assert_eq!(
+            h.click(slider.track.right_center()),
+            vec![SettingsAction::SetCustomWidth(MAX_WIDTH)]
+        );
+    }
+
+    #[test]
+    fn right_clicking_a_color_does_nothing() {
+        let mut h = Harness::new();
+        h.open(Section::Drawing);
+        let (swatches, _) = color_cells(h.control(0), PALETTE.len());
+        assert_eq!(h.right_click(swatches[3].center()), vec![]);
+        assert_eq!(h.state.editor, None);
     }
 
     #[test]

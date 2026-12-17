@@ -4,7 +4,9 @@
 //! the part that falls on its monitor.
 
 use crate::anim::Tween;
-use crate::annotation::{Annotations, Shape, Style, Tool, bend_through, label_size, snap_45};
+use crate::annotation::{
+    Annotations, Custom, Palette, Shape, Style, Tool, bend_through, label_size, snap_45,
+};
 pub use crate::overlay_ui::CaptureMode;
 use egui::{Pos2, Rect, Vec2, pos2};
 
@@ -76,6 +78,10 @@ pub struct Desktop {
     /// The active drawing tool, the style of new drawings, and the drawings.
     tool: Tool,
     style: Style,
+    /// The colors offered, as the user arranged them.
+    palette: Palette,
+    /// The user's own color and width, and the recent colors.
+    custom: Custom,
     annotations: Annotations,
     /// Shift is held: squares, circles, 45° lines.
     constrain: bool,
@@ -123,6 +129,8 @@ impl Desktop {
             controls: hovered.unwrap_or(0),
             tool: Tool::default(),
             style: Style::default(),
+            palette: Palette::default(),
+            custom: Custom::default(),
             annotations: Annotations::default(),
             constrain: false,
             moving_shape: None,
@@ -349,6 +357,44 @@ impl Desktop {
 
     pub fn set_width(&mut self, width: f32) {
         self.style.width = width;
+        self.changed();
+    }
+
+    pub fn palette(&self) -> &Palette {
+        &self.palette
+    }
+
+    pub fn set_palette(&mut self, palette: Palette) {
+        self.palette = palette;
+        self.changed();
+    }
+
+    pub fn custom(&self) -> Custom {
+        self.custom
+    }
+
+    pub fn set_custom(&mut self, custom: Custom) {
+        self.custom = custom;
+        self.changed();
+    }
+
+    /// Changes the custom color and draws with it.
+    pub fn set_custom_color(&mut self, color: egui::Color32) {
+        self.custom.set_color(color);
+        self.set_color(color.to_opaque());
+    }
+
+    /// Changes the custom width and draws with it.
+    pub fn set_custom_width(&mut self, width: f32) {
+        self.custom.set_width(width);
+        if let Some(width) = self.custom.width {
+            self.set_width(width);
+        }
+    }
+
+    /// Adds `color` to the color picker's recent colors.
+    pub fn remember_color(&mut self, color: egui::Color32) {
+        self.custom.remember(color);
         self.changed();
     }
 
@@ -1033,6 +1079,19 @@ mod tests {
         drag(&mut d, (150., 150.), (300., 250.));
         let style = d.annotations().iter().next().unwrap().style;
         assert_eq!((style.color, style.width), (PALETTE[4], WIDTHS[2]));
+    }
+
+    #[test]
+    fn the_custom_style_changes_and_draws_with_it() {
+        let mut d = desk(CaptureMode::Area);
+        let teal = egui::Color32::from_rgb(20, 184, 166);
+        d.set_custom_color(teal);
+        d.set_custom_width(2.4);
+        assert_eq!(
+            (d.custom().color, d.custom().width),
+            (Some(teal), Some(2.0))
+        );
+        assert_eq!((d.style().color, d.style().width), (teal, 2.0));
     }
 
     #[test]

@@ -1,43 +1,16 @@
-//! System tray icon and its menu.
+//! System tray icon. Its menu is drawn by printaí (see
+//! `printai_editor::menu_window`), so it matches the capture overlay.
 
-use tray_icon::menu::{Menu, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 const ICON_SIZE: u32 = 32;
 
 pub struct Tray {
-    pub take_id: MenuId,
-    pub settings_id: MenuId,
-    pub fix_id: MenuId,
-    pub quit_id: MenuId,
-    fix_item: MenuItem,
-    menu: Menu,
     _icon: TrayIcon,
 }
 
-impl Tray {
-    /// Removes "Fix PrintScreen conflict…" once the conflict is gone.
-    pub fn remove_fix_item(&self) {
-        let _ = self.menu.remove(&self.fix_item);
-    }
-}
-
 /// Builds the tray icon. Must run after the event loop has started.
-pub fn create_tray(show_fix: bool) -> Result<Tray, String> {
-    let take = MenuItem::new("Take screenshot", true, None);
-    let settings = MenuItem::new("Settings…", true, None);
-    let fix = MenuItem::new("Fix PrintScreen conflict…", true, None);
-    let quit = MenuItem::new("Quit", true, None);
-    let menu = Menu::new();
-    menu.append_items(&[&take, &settings])
-        .map_err(|e| format!("building tray menu: {e}"))?;
-    if show_fix {
-        menu.append(&fix)
-            .map_err(|e| format!("building tray menu: {e}"))?;
-    }
-    menu.append_items(&[&PredefinedMenuItem::separator(), &quit])
-        .map_err(|e| format!("building tray menu: {e}"))?;
-
+pub fn create_tray() -> Result<Tray, String> {
     // The icon embedded in the executable (resource 1, see build.rs): Windows
     // picks its exact size for the tray at the current display scale. The
     // drawn icon only covers a build without it.
@@ -50,22 +23,12 @@ pub fn create_tray(show_fix: bool) -> Result<Tray, String> {
         }
     };
     let tray = TrayIconBuilder::new()
-        .with_menu(Box::new(menu.clone()))
-        .with_menu_on_left_click(false)
         .with_tooltip("printaí")
         .with_icon(icon)
         .build()
         .map_err(|e| format!("creating tray icon: {e}"))?;
 
-    Ok(Tray {
-        take_id: take.id().clone(),
-        settings_id: settings.id().clone(),
-        fix_id: fix.id().clone(),
-        quit_id: quit.id().clone(),
-        fix_item: fix,
-        menu,
-        _icon: tray,
-    })
+    Ok(Tray { _icon: tray })
 }
 
 pub fn is_left_click(event: &TrayIconEvent) -> bool {
@@ -77,6 +40,30 @@ pub fn is_left_click(event: &TrayIconEvent) -> bool {
             ..
         }
     )
+}
+
+/// Where a right-click on the icon happened, for opening the menu: the
+/// cursor and the icon's rectangle (left, top, right, bottom), in physical
+/// desktop pixels.
+pub fn right_click_at(event: &TrayIconEvent) -> Option<((f64, f64), [f64; 4])> {
+    match event {
+        TrayIconEvent::Click {
+            button: MouseButton::Right,
+            button_state: MouseButtonState::Up,
+            position,
+            rect,
+            ..
+        } => Some((
+            (position.x, position.y),
+            [
+                rect.position.x,
+                rect.position.y,
+                rect.position.x + f64::from(rect.size.width),
+                rect.position.y + f64::from(rect.size.height),
+            ],
+        )),
+        _ => None,
+    }
 }
 
 /// A blue rounded square with a white camera-lens ring, drawn in code so the

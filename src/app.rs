@@ -7,6 +7,8 @@ use image::RgbaImage;
 use printai_editor::annotation::Style;
 use printai_editor::compose::crop_desktop;
 use printai_editor::desktop::{DeskRect, Desktop};
+use printai_editor::menu_ui::{MenuItem, MenuOutcome};
+use printai_editor::menu_window::MenuWindow;
 use printai_editor::overlay_ui::{Action, CaptureMode, OverlayOutcome};
 use printai_editor::overlay_window::{OverlayWindow, overlay_window_size};
 use printai_editor::session::Session;
@@ -15,7 +17,6 @@ use printai_editor::settings_window::SettingsWindow;
 use std::path::PathBuf;
 use std::time::Instant;
 use tray_icon::TrayIconEvent;
-use tray_icon::menu::MenuEvent;
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
 use winit::event::WindowEvent;
@@ -25,7 +26,6 @@ use winit::window::WindowId;
 pub enum AppEvent {
     PrintScreen,
     Tray(TrayIconEvent),
-    Menu(MenuEvent),
     /// The user answered the Snipping Tool conflict question.
     SnippingAnswer(SnippingAnswer),
     /// The folder picker opened from Settings closed (`None`: cancelled).
@@ -157,6 +157,8 @@ pub struct App {
     started: bool,
     /// The settings window, while open.
     settings: Option<SettingsWindow>,
+    /// The tray menu, created hidden at startup.
+    menu: Option<MenuWindow>,
     /// Snipping Tool also opens on PrintScreen.
     snipping_conflict: bool,
     /// printaí starts with Windows (read when Settings opens).
@@ -183,6 +185,7 @@ impl App {
             clock: Instant::now(),
             started: false,
             settings: None,
+            menu: None,
             snipping_conflict: false,
             autostart: false,
             picking_folder: false,
@@ -259,6 +262,9 @@ impl App {
     }
 
     fn start_selection(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(menu) = self.menu.as_mut() {
+            menu.hide();
+        }
         let current: Vec<MonitorKey> = event_loop
             .available_monitors()
             .map(|m| {
@@ -287,6 +293,8 @@ impl App {
             initial_mode(&self.config),
             cursor,
         );
+        self.desk.set_custom(self.config.custom);
+        self.desk.set_palette(self.config.palette.clone());
         self.desk.set_style(initial_style(&self.config));
         self.desk.set_show_hints(self.config.show_hints);
         let now = self.now();
@@ -350,7 +358,9 @@ impl App {
         copied: Option<DeskRect>,
         toast: Option<&'static str>,
     ) -> Option<Vec<Option<RgbaImage>>> {
-        if remember_style(&mut self.config, self.desk.style()) {
+        let custom_changed = self.config.custom != self.desk.custom();
+        self.config.custom = self.desk.custom();
+        if remember_style(&mut self.config, self.desk.style()) || custom_changed {
             self.store_config();
         }
         let toast_on = self.desk.toolbar_monitor();
@@ -474,9 +484,6 @@ impl App {
             SnippingAnswer::Fixed => {
                 self.snipping_conflict = false;
                 self.redraw_settings();
-                if let Some(tray) = &self.tray {
-                    tray.remove_fix_item();
-                }
                 if self.config.snipping_prompt_dismissed {
                     self.config.snipping_prompt_dismissed = false;
                     self.store_config();
@@ -487,6 +494,40 @@ impl App {
                 self.config.snipping_prompt_dismissed = true;
                 self.store_config();
             }
+        }
+    }
+
+    /// Opens the tray menu next to the icon, on the monitor under the
+    /// cursor (all in physical desktop pixels).
+    fn open_menu(&mut self, event_loop: &ActiveEventLoop, cursor: (f64, f64), icon: [f64; 4]) {
+        if self.session.is_some() {
+            return;
+        }
+        let Some(menu) = self.menu.as_mut() else {
+            return;
+        };
+        let contains = |m: &winit::monitor::MonitorHandle| {
+            let (p, s) = (m.position(), m.size());
+            let (x, y) = (cursor.0 - f64::from(p.x), cursor.1 - f64::from(p.y));
+            (0.0..f64::from(s.width)).contains(&x) && (0.0..f64::from(s.height)).contains(&y)
+        };
+        let Some(monitor) = event_loop
+            .available_monitors()
+            .find(contains)
+            .or_else(|| event_loop.primary_monitor())
+        else {
+            return;
+        };
+        menu.open(cursor, icon, &monitor, self.snipping_conflict);
+        platform::focus_overlay(menu.window());
+    }
+
+    fn menu_chose(&mut self, event_loop: &ActiveEventLoop, item: MenuItem) {
+        match item {
+            MenuItem::Take => self.on_printscreen(event_loop),
+            MenuItem::Settings => self.open_settings(event_loop),
+            MenuItem::FixConflict => self.ask_about_snipping(),
+            MenuItem::Quit => event_loop.exit(),
         }
     }
 
@@ -535,6 +576,8 @@ impl App {
             save_dir_is_default: self.config.save_dir.is_none(),
             copy_on_save: self.config.copy_on_save,
             version: env!("CARGO_PKG_VERSION").into(),
+            custom: self.config.custom,
+            palette: self.config.palette.clone(),
         }
     }
 
@@ -596,6 +639,33 @@ impl App {
                 config.draw_color = Some([color.r(), color.g(), color.b()]);
             }
             SettingsAction::SetWidth(width) => config.draw_width = Some(width),
+            SettingsAction::SetCustomColor(color) => {
+                config.custom.set_color(color);
+                config.custom.remember(color);
+                config.draw_color = Some([color.r(), color.g(), color.b()]);
+            }
+            SettingsAction::SetPaletteColor(index, color) => {
+                // The start color follows the palette color it was.
+                let old = config
+                    .palette
+                    .colors()
+                    .get(index)
+                    .map(|c| [c.r(), c.g(), c.b()]);
+                config.palette.set(index, color);
+                config.custom.remember(color);
+                if old.is_some() && config.draw_color == old {
+                    config.draw_color = Some([color.r(), color.g(), color.b()]);
+                }
+            }
+            SettingsAction::AddPaletteColor(color) => {
+                config.palette.add(color);
+            }
+            SettingsAction::RemovePaletteColor(index) => config.palette.remove(index),
+            SettingsAction::ResetPalette => config.palette = Default::default(),
+            SettingsAction::SetCustomWidth(width) => {
+                config.custom.set_width(width);
+                config.draw_width = config.custom.width;
+            }
             SettingsAction::SetRememberStyle(on) => config.remember_style = on,
             SettingsAction::SetCopyOnSave(on) => config.copy_on_save = on,
         }
@@ -694,7 +764,7 @@ impl ApplicationHandler<AppEvent> for App {
         let conflict =
             snipping::snipping_enabled(platform::read_snipping_value(), platform::windows_build());
         self.snipping_conflict = conflict;
-        match tray::create_tray(conflict) {
+        match tray::create_tray() {
             Ok(tray) => self.tray = Some(tray),
             Err(e) => log::error!("{e}"),
         }
@@ -705,31 +775,43 @@ impl ApplicationHandler<AppEvent> for App {
             }
         }
         self.build_overlays(event_loop);
+        match MenuWindow::new(event_loop, self.font.as_deref()) {
+            Ok(menu) => {
+                platform::tweak_menu_window(menu.window());
+                self.menu = Some(menu);
+            }
+            Err(e) => log::error!("creating the tray menu: {e}"),
+        }
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: AppEvent) {
         match event {
             AppEvent::PrintScreen => self.on_printscreen(event_loop),
             AppEvent::Tray(e) if tray::is_left_click(&e) => self.on_printscreen(event_loop),
-            AppEvent::Tray(_) => {}
-            AppEvent::SnippingAnswer(answer) => self.on_snipping_answer(answer),
-            AppEvent::SaveFolderPicked(picked) => self.on_save_folder_picked(picked),
-            AppEvent::Menu(e) => {
-                let Some(tray) = &self.tray else { return };
-                if e.id == tray.take_id {
-                    self.on_printscreen(event_loop);
-                } else if e.id == tray.settings_id {
-                    self.open_settings(event_loop);
-                } else if e.id == tray.fix_id {
-                    self.ask_about_snipping();
-                } else if e.id == tray.quit_id {
-                    event_loop.exit();
+            AppEvent::Tray(e) => {
+                if let Some((cursor, icon)) = tray::right_click_at(&e) {
+                    self.open_menu(event_loop, cursor, icon);
                 }
             }
+            AppEvent::SnippingAnswer(answer) => self.on_snipping_answer(answer),
+            AppEvent::SaveFolderPicked(picked) => self.on_save_folder_picked(picked),
         }
     }
 
-    fn window_event(&mut self, _: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if let Some(menu) = self.menu.as_mut()
+            && menu.id() == id
+        {
+            match menu.on_window_event(&event) {
+                Some(MenuOutcome::Chose(item)) => {
+                    menu.hide();
+                    self.menu_chose(event_loop, item);
+                }
+                Some(MenuOutcome::Close) => menu.hide(),
+                None => {}
+            }
+            return;
+        }
         if self.settings.as_ref().is_some_and(|w| w.id() == id) {
             self.settings_event(&event);
             return;

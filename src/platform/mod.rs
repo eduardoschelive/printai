@@ -14,5 +14,5 @@ mod windows;
 pub use windows::{
     acquire_single_instance, ask_yes_no, cursor_position, disable_snipping_printscreen,
     focus_overlay, open_folder, open_url, pick_folder, read_snipping_value, start_printscreen_hook,
-    tweak_overlay, tweak_settings_window, ui_font, windows_build,
+    tweak_menu_window, tweak_overlay, tweak_settings_window, ui_font, windows_build,
 };
