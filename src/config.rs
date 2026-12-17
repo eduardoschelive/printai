@@ -1,6 +1,11 @@
 //! Plain-text settings: `key = value` lines in `config.txt`.
 
-use printai_editor::annotation::{Custom, MAX_WIDTH, MIN_WIDTH, Palette};
+use printai_editor::annotation::{Custom, MAX_WIDTH, MIN_WIDTH, Palette, Tool};
+use printai_editor::edit_bar::Toolbar;
+use printai_editor::keys::Keymap;
+use printai_editor::options::{
+    DEFAULT_FILE_NAME, EnterAction, ImageFormat, TRAY_DELAYS, file_name_problem,
+};
 use printai_editor::overlay_ui::CaptureMode;
 use std::path::{Path, PathBuf};
 
@@ -28,6 +33,22 @@ pub struct Config {
     pub custom: Custom,
     /// The colors offered while drawing.
     pub palette: Palette,
+    /// The editing bar's buttons and their order.
+    pub toolbar: Toolbar,
+    /// The tool a capture starts with.
+    pub start_tool: Tool,
+    /// What Enter does with the selection.
+    pub enter_action: EnterAction,
+    /// Seconds to wait before a capture started from the tray.
+    pub tray_delay: u32,
+    /// Show a magnifier by the cursor while selecting.
+    pub magnifier: bool,
+    /// The file format Save writes.
+    pub format: ImageFormat,
+    /// How saved files are named (see `options::DEFAULT_FILE_NAME`).
+    pub file_name: String,
+    /// The capture's shortcuts.
+    pub keymap: Keymap,
 }
 
 impl Default for Config {
@@ -44,6 +65,14 @@ impl Default for Config {
             copy_on_save: false,
             custom: Custom::default(),
             palette: Palette::default(),
+            toolbar: Toolbar::default(),
+            start_tool: Tool::Move,
+            enter_action: EnterAction::Copy,
+            tray_delay: 0,
+            magnifier: true,
+            format: ImageFormat::Png,
+            file_name: DEFAULT_FILE_NAME.to_owned(),
+            keymap: Keymap::default(),
         }
     }
 }
@@ -129,6 +158,40 @@ pub fn parse(text: &str) -> Config {
                     config.custom.set_width(width);
                 }
             }
+            "toolbar" => config.toolbar = Toolbar::from_config(value),
+            "keys" => config.keymap = Keymap::from_config(value),
+            "start_tool" => {
+                if let Some(tool) = Tool::from_key(value) {
+                    config.start_tool = tool;
+                }
+            }
+            "enter_action" => {
+                if let Some(action) = EnterAction::from_key(value) {
+                    config.enter_action = action;
+                }
+            }
+            "tray_delay" => {
+                if let Ok(seconds) = value.parse()
+                    && TRAY_DELAYS.contains(&seconds)
+                {
+                    config.tray_delay = seconds;
+                }
+            }
+            "magnifier" => {
+                if let Ok(on) = value.parse() {
+                    config.magnifier = on;
+                }
+            }
+            "format" => {
+                if let Some(format) = ImageFormat::from_extension(value) {
+                    config.format = format;
+                }
+            }
+            "file_name" => {
+                if file_name_problem(value).is_none() {
+                    config.file_name = value.to_owned();
+                }
+            }
             "recent_colors" => {
                 let colors: Option<Vec<[u8; 3]>> = value
                     .split(',')
@@ -189,6 +252,18 @@ pub fn render(config: &Config) -> String {
     if !recent.is_empty() {
         out += &format!("recent_colors = {}\n", recent.join(","));
     }
+    out += &format!(
+        "toolbar = {}\nstart_tool = {}\nenter_action = {}\ntray_delay = {}\nmagnifier = {}\n\
+         format = {}\nfile_name = {}\nkeys = {}\n",
+        config.toolbar.to_config(),
+        config.start_tool.key(),
+        config.enter_action.key(),
+        config.tray_delay,
+        config.magnifier,
+        config.format.extension(),
+        config.file_name.trim(),
+        config.keymap.to_config(),
+    );
     out
 }
 
@@ -318,8 +393,30 @@ mod tests {
                 custom
             },
             palette: Palette::from_rgb(&[[20, 184, 166], [236, 72, 153]]).unwrap_or_default(),
+            toolbar: Toolbar::from_config("step,-move,rect"),
+            start_tool: Tool::Arrow,
+            enter_action: EnterAction::CopyAndSave,
+            tray_delay: 5,
+            magnifier: false,
+            format: ImageFormat::Jpeg,
+            file_name: "Shot {date} {time}".to_owned(),
+            keymap: Keymap::from_config("rect:Ctrl+Z,step:,save_as:F12"),
         };
         assert_eq!(parse(&render(&config)), config);
+    }
+
+    #[test]
+    fn unusable_new_settings_fall_back_to_defaults() {
+        for text in [
+            "start_tool = laser",
+            "enter_action = print",
+            "tray_delay = 7",
+            "format = gif",
+            "file_name = a/b",
+            "file_name = ",
+        ] {
+            assert_eq!(parse(text), Config::default(), "{text}");
+        }
     }
 
     #[test]

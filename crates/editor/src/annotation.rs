@@ -218,6 +218,69 @@ pub enum Tool {
     Arrow,
     Pen,
     Text,
+    /// Numbered steps: each click places the next number and an
+    /// explanation beside it.
+    Step,
+}
+
+impl Tool {
+    /// Every tool, in the bar's default order.
+    pub const ALL: [Tool; 8] = [
+        Self::Move,
+        Self::Rect,
+        Self::Ellipse,
+        Self::Line,
+        Self::Arrow,
+        Self::Pen,
+        Self::Text,
+        Self::Step,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Move => "Move",
+            Self::Rect => "Rectangle",
+            Self::Ellipse => "Ellipse",
+            Self::Line => "Line",
+            Self::Arrow => "Arrow",
+            Self::Pen => "Pen",
+            Self::Text => "Text",
+            Self::Step => "Step",
+        }
+    }
+
+    /// Its key in the config file.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Move => "move",
+            Self::Rect => "rect",
+            Self::Ellipse => "ellipse",
+            Self::Line => "line",
+            Self::Arrow => "arrow",
+            Self::Pen => "pen",
+            Self::Text => "text",
+            Self::Step => "step",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|t| t.key() == key)
+    }
+
+    /// The key that picks it while capturing.
+    pub fn shortcut(self) -> egui::Key {
+        use egui::Key;
+        match self {
+            Self::Move => Key::V,
+            Self::Rect => Key::R,
+            Self::Ellipse => Key::E,
+            Self::Line => Key::L,
+            Self::Arrow => Key::A,
+            Self::Pen => Key::P,
+            Self::Text => Key::T,
+            Self::Step => Key::S,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -272,6 +335,33 @@ pub enum Shape {
         text: String,
         size: f32,
     },
+    /// A numbered badge centered on `center`; its explanation is the label.
+    Step {
+        center: Pos2,
+        number: u32,
+    },
+}
+
+/// The radius of a step's badge, in pixels, following the stroke width.
+pub fn step_radius(width: f32) -> f32 {
+    9.0 + width * 1.6
+}
+
+/// The color of a step's number on a badge of `color`: white, or near
+/// black on light colors.
+pub fn step_ink(color: Color32) -> Color32 {
+    let luma =
+        0.299 * f32::from(color.r()) + 0.587 * f32::from(color.g()) + 0.114 * f32::from(color.b());
+    if luma > 170.0 {
+        Color32::from_rgb(17, 17, 17)
+    } else {
+        Color32::WHITE
+    }
+}
+
+/// The font size of a step's number.
+pub fn step_number_size(width: f32) -> f32 {
+    step_radius(width) * 1.1
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -376,6 +466,7 @@ impl Annotation {
             }
             Shape::Pen(points) => points.iter_mut().for_each(|p| *p += d),
             Shape::Text { pos, .. } => *pos += d,
+            Shape::Step { center, .. } => *center += d,
         }
     }
 
@@ -414,6 +505,9 @@ impl Annotation {
                 .windows(2)
                 .any(|w| segment_distance(p, w[0], w[1]) <= reach),
             Shape::Text { .. } => self.bounds().expand(4.0).contains(p),
+            Shape::Step { center, .. } => {
+                center.distance(p) <= step_radius(self.style.width) + HIT_SLOP || self.label_hit(p)
+            }
         }
     }
 
@@ -433,6 +527,14 @@ impl Annotation {
             }
             Shape::Pen(points) => egui::Rect::from_points(points).expand(half),
             Shape::Text { pos, text, size } => crate::render::text_bounds(*pos, text, *size),
+            Shape::Step { center, .. } => {
+                let r = step_radius(self.style.width);
+                let badge = egui::Rect::from_center_size(*center, Vec2::splat(2.0 * r));
+                match self.label_box() {
+                    Some(label) => badge.union(label),
+                    None => badge,
+                }
+            }
         }
     }
 
@@ -443,6 +545,10 @@ impl Annotation {
             Shape::Rect(a, b) | Shape::Ellipse(a, b) => Some(a.lerp(b, 0.5)),
             Shape::Line(..) | Shape::Arrow(..) => self.mid(),
             Shape::Pen(_) | Shape::Text { .. } => None,
+            // Left-aligned beside the badge (see `label_box`).
+            Shape::Step { center, .. } => {
+                Some(center + Vec2::new(step_radius(self.style.width) * 1.4, 0.0))
+            }
         }
     }
 
@@ -455,7 +561,14 @@ impl Annotation {
         let size = label_size(self.style.width);
         let text = crate::render::text_bounds(Pos2::ZERO, &self.label, size);
         let room = text.size() + Vec2::new(size * 0.5, size * 0.2);
-        Some(egui::Rect::from_center_size(self.label_anchor()?, room))
+        let anchor = self.label_anchor()?;
+        Some(match self.shape {
+            // A step's explanation starts at its anchor and reads rightwards.
+            Shape::Step { .. } => {
+                egui::Rect::from_min_size(anchor - Vec2::new(0.0, room.y / 2.0), room)
+            }
+            _ => egui::Rect::from_center_size(anchor, room),
+        })
     }
 
     /// What to stroke: a line's or arrow's shaft, broken around its label
@@ -481,6 +594,7 @@ impl Annotation {
             }
             Shape::Pen(points) => points.len() >= 2,
             Shape::Text { text, .. } => !text.trim().is_empty(),
+            Shape::Step { .. } => true,
         }
     }
 }
@@ -503,7 +617,7 @@ impl Annotations {
     /// text tool).
     pub fn begin(&mut self, tool: Tool, p: Pos2, style: Style) {
         let shape = match tool {
-            Tool::Move => return,
+            Tool::Move | Tool::Step => return,
             Tool::Text => return self.begin_text(p, style),
             Tool::Rect => Shape::Rect(p, p),
             Tool::Ellipse => Shape::Ellipse(p, p),
@@ -523,6 +637,26 @@ impl Annotations {
             size: text_size(style.width),
         };
         self.drawing = Some(Annotation::new(shape, style));
+    }
+
+    /// Places the next step (numbered one past the highest so far) at `p`;
+    /// returns its index.
+    pub fn add_step(&mut self, p: Pos2, style: Style) -> usize {
+        self.finish();
+        let number = self
+            .done
+            .iter()
+            .filter_map(|a| match a.shape {
+                Shape::Step { number, .. } => Some(number),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0)
+            + 1;
+        self.checkpoint();
+        self.done
+            .push(Annotation::new(Shape::Step { center: p, number }, style));
+        self.done.len() - 1
     }
 
     /// Opens finished text `index` for editing again (undo brings back the
@@ -583,7 +717,7 @@ impl Annotations {
                     points.push(p);
                 }
             }
-            Shape::Text { .. } => {}
+            Shape::Text { .. } | Shape::Step { .. } => {}
         }
     }
 
@@ -648,6 +782,15 @@ impl Annotations {
         self.done.iter().rposition(|a| a.hit(p))
     }
 
+    /// Takes shape `index` away, as one undo step.
+    pub fn remove(&mut self, index: usize) {
+        if index < self.done.len() {
+            self.finish();
+            self.checkpoint();
+            self.done.remove(index);
+        }
+    }
+
     /// Starts moving shape `index`; the move is one undo step.
     pub fn begin_move(&mut self, index: usize) {
         if index < self.done.len() {
@@ -692,6 +835,23 @@ impl Annotations {
             .get_mut(index)
             .filter(|a| a.label_anchor().is_some())
             .map(|a| &mut a.label)
+    }
+
+    /// Gives shape `index` a new style (while its label is being typed).
+    pub fn restyle(&mut self, index: usize, style: Style) {
+        if let Some(a) = self.done.get_mut(index) {
+            a.style = style;
+        }
+    }
+
+    /// Gives the text being typed a new color and size.
+    pub fn restyle_drawing(&mut self, style: Style) {
+        if let Some(a) = self.drawing.as_mut()
+            && let Shape::Text { size, .. } = &mut a.shape
+        {
+            *size = text_size(style.width);
+            a.style = style;
+        }
     }
 
     /// Takes an undo step now (before an edit made through `label_mut`,

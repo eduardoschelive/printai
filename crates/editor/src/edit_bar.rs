@@ -3,6 +3,8 @@
 //! popovers. Layout is pure geometry so it can be tested.
 
 pub use crate::annotation::Tool;
+use crate::keys::{Command, Keymap};
+use crate::options::EnterAction;
 use egui::{Pos2, Rect, pos2, vec2};
 
 /// Button size, in points.
@@ -24,20 +26,149 @@ pub enum BarButton {
     Copy,
 }
 
-const GROUPS: [&[BarButton]; 5] = [
-    &[BarButton::Tool(Tool::Move)],
-    &[
-        BarButton::Tool(Tool::Rect),
-        BarButton::Tool(Tool::Ellipse),
-        BarButton::Tool(Tool::Line),
-        BarButton::Tool(Tool::Arrow),
-        BarButton::Tool(Tool::Pen),
-        BarButton::Tool(Tool::Text),
-    ],
-    &[BarButton::Color, BarButton::Width],
-    &[BarButton::Undo, BarButton::Redo],
-    &[BarButton::Cancel, BarButton::Save, BarButton::Copy],
-];
+impl BarButton {
+    /// The buttons the user can show, hide and reorder, in their default
+    /// order. Cancel, Save and Copy always end the bar.
+    pub const ARRANGEABLE: [BarButton; 12] = [
+        Self::Tool(Tool::Move),
+        Self::Tool(Tool::Rect),
+        Self::Tool(Tool::Ellipse),
+        Self::Tool(Tool::Line),
+        Self::Tool(Tool::Arrow),
+        Self::Tool(Tool::Pen),
+        Self::Tool(Tool::Text),
+        Self::Tool(Tool::Step),
+        Self::Color,
+        Self::Width,
+        Self::Undo,
+        Self::Redo,
+    ];
+    const ACTIONS: [BarButton; 3] = [Self::Cancel, Self::Save, Self::Copy];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Tool(tool) => tool.name(),
+            Self::Color => "Color",
+            Self::Width => "Width",
+            Self::Undo => "Undo",
+            Self::Redo => "Redo",
+            Self::Cancel => "Cancel",
+            Self::Save => "Save",
+            Self::Copy => "Copy",
+        }
+    }
+
+    /// Its key in the config file.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Tool(tool) => tool.key(),
+            Self::Color => "color",
+            Self::Width => "width",
+            Self::Undo => "undo",
+            Self::Redo => "redo",
+            Self::Cancel => "cancel",
+            Self::Save => "save",
+            Self::Copy => "copy",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ARRANGEABLE.into_iter().find(|b| b.key() == key)
+    }
+
+    /// Buttons of one kind sit together; a thin line separates kinds.
+    fn kind(self) -> u8 {
+        match self {
+            Self::Tool(Tool::Move) => 0,
+            Self::Tool(_) => 1,
+            Self::Color | Self::Width => 2,
+            Self::Undo | Self::Redo => 3,
+            Self::Cancel | Self::Save | Self::Copy => 4,
+        }
+    }
+}
+
+/// Which arrangeable buttons the bar shows, and in what order: every one of
+/// them, each shown or hidden.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Toolbar(Vec<(BarButton, bool)>);
+
+impl Default for Toolbar {
+    fn default() -> Self {
+        Self(BarButton::ARRANGEABLE.map(|b| (b, true)).to_vec())
+    }
+}
+
+impl Toolbar {
+    /// Every arrangeable button in order, with whether it is shown.
+    pub fn items(&self) -> &[(BarButton, bool)] {
+        &self.0
+    }
+
+    /// The shown buttons, in order.
+    pub fn shown(&self) -> impl Iterator<Item = BarButton> + '_ {
+        self.0.iter().filter(|(_, on)| *on).map(|(b, _)| *b)
+    }
+
+    pub fn shows(&self, button: BarButton) -> bool {
+        self.0.iter().any(|(b, on)| *b == button && *on)
+    }
+
+    /// The tools shown, in order.
+    pub fn tools(&self) -> impl Iterator<Item = Tool> + '_ {
+        self.shown().filter_map(|b| match b {
+            BarButton::Tool(tool) => Some(tool),
+            _ => None,
+        })
+    }
+
+    pub fn set_shown(&mut self, button: BarButton, on: bool) {
+        if let Some(item) = self.0.iter_mut().find(|(b, _)| *b == button) {
+            item.1 = on;
+        }
+    }
+
+    /// Moves the item at `from` so it ends up at `to`.
+    pub fn move_item(&mut self, from: usize, to: usize) {
+        if from < self.0.len() && to < self.0.len() {
+            let item = self.0.remove(from);
+            self.0.insert(to, item);
+        }
+    }
+
+    /// As written in the config file: keys in order, hidden ones after a
+    /// `-`.
+    pub fn to_config(&self) -> String {
+        self.0
+            .iter()
+            .map(|(b, on)| format!("{}{}", if *on { "" } else { "-" }, b.key()))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    /// From the config file. Unknown keys are skipped; buttons it doesn't
+    /// mention (say, added in a later version) come last, shown.
+    pub fn from_config(text: &str) -> Self {
+        let mut items: Vec<(BarButton, bool)> = Vec::new();
+        for word in text.split(',').map(str::trim) {
+            let (key, on) = match word.strip_prefix('-') {
+                Some(key) => (key.trim(), false),
+                None => (word, true),
+            };
+            if let Some(button) = BarButton::from_key(key)
+                && !items.iter().any(|(b, _)| *b == button)
+            {
+                items.push((button, on));
+            }
+        }
+        for button in BarButton::ARRANGEABLE {
+            if !items.iter().any(|(b, _)| *b == button) {
+                items.push((button, true));
+            }
+        }
+        Self(items)
+    }
+}
 
 /// The bar's panel and every button's rectangle, in window points.
 #[derive(Debug, Clone, PartialEq)]
@@ -66,13 +197,18 @@ impl EditBar {
 
 /// Lays the bar out right-aligned below the selection `sel`; above it when
 /// there is no room below; inside its bottom edge when neither fits. Always
-/// kept on `screen`.
-pub fn edit_bar(sel: Rect, screen: Rect) -> EditBar {
-    let count: usize = GROUPS.iter().map(|g| g.len()).sum();
-    let gaps: usize = GROUPS.iter().map(|g| g.len() - 1).sum();
+/// kept on `screen`. It holds the buttons `toolbar` shows, then Cancel,
+/// Save and Copy.
+pub fn edit_bar(sel: Rect, screen: Rect, toolbar: &Toolbar) -> EditBar {
+    let order: Vec<BarButton> = toolbar.shown().chain(BarButton::ACTIONS).collect();
+    let breaks = order
+        .windows(2)
+        .filter(|w| w[0].kind() != w[1].kind())
+        .count();
+    let count = order.len();
     let width = count as f32 * BUTTON
-        + gaps as f32 * GAP
-        + (GROUPS.len() - 1) as f32 * SEPARATOR
+        + (count - 1 - breaks) as f32 * GAP
+        + breaks as f32 * SEPARATOR
         + 2.0 * PADDING;
     let height = BUTTON + 2.0 * PADDING;
 
@@ -91,20 +227,18 @@ pub fn edit_bar(sel: Rect, screen: Rect) -> EditBar {
     let panel = Rect::from_min_size(pos2(right - width, top), vec2(width, height));
 
     let mut buttons = Vec::with_capacity(count);
-    let mut separators = Vec::with_capacity(GROUPS.len() - 1);
+    let mut separators = Vec::with_capacity(breaks);
     let mut x = panel.min.x + PADDING;
-    for (g, group) in GROUPS.iter().enumerate() {
-        if g > 0 {
+    for (i, button) in order.iter().enumerate() {
+        if i > 0 && order[i - 1].kind() != button.kind() {
             separators.push(x - GAP + SEPARATOR / 2.0);
             x += SEPARATOR - GAP;
         }
-        for button in *group {
-            buttons.push((
-                *button,
-                Rect::from_min_size(pos2(x, top + PADDING), vec2(BUTTON, BUTTON)),
-            ));
-            x += BUTTON + GAP;
-        }
+        buttons.push((
+            *button,
+            Rect::from_min_size(pos2(x, top + PADDING), vec2(BUTTON, BUTTON)),
+        ));
+        x += BUTTON + GAP;
     }
     EditBar {
         panel,
@@ -236,23 +370,47 @@ pub fn popover_layout(
     }
 }
 
-/// The hover label for a button, with its shortcut.
-pub fn tooltip(button: BarButton) -> &'static str {
-    match button {
-        BarButton::Tool(Tool::Move) => "Move  V  (drawings or the selection)",
-        BarButton::Tool(Tool::Rect) => "Rectangle  R  (Shift: square)",
-        BarButton::Tool(Tool::Ellipse) => "Ellipse  E  (Shift: circle)",
-        BarButton::Tool(Tool::Line) => "Line  L  (Shift: straight)",
-        BarButton::Tool(Tool::Arrow) => "Arrow  A  (Shift: straight)",
-        BarButton::Tool(Tool::Pen) => "Pen  P",
-        BarButton::Tool(Tool::Text) => "Text  T",
-        BarButton::Color => "Color",
-        BarButton::Width => "Width",
-        BarButton::Undo => "Undo  Ctrl+Z",
-        BarButton::Redo => "Redo  Ctrl+Y",
-        BarButton::Cancel => "Cancel  Esc",
-        BarButton::Save => "Save  Ctrl+S",
-        BarButton::Copy => "Copy  Enter",
+/// The hover label for a button, with its shortcut as `keys` sets it;
+/// `enter` is what Enter does.
+pub fn tooltip(button: BarButton, enter: EnterAction, keys: &Keymap) -> String {
+    let command = match button {
+        BarButton::Tool(tool) => Some(Command::Tool(tool)),
+        BarButton::Undo => Some(Command::Undo),
+        BarButton::Redo => Some(Command::Redo),
+        BarButton::Save => Some(Command::Save),
+        BarButton::Copy => Some(Command::Copy),
+        BarButton::Color | BarButton::Width | BarButton::Cancel => None,
+    };
+    let mut keys: Vec<String> = command
+        .and_then(|c| keys.combo(c))
+        .map(|k| k.label())
+        .into_iter()
+        .collect();
+    let enter_here = match button {
+        BarButton::Copy => enter == EnterAction::Copy,
+        BarButton::Save => enter == EnterAction::Save,
+        BarButton::Cancel => {
+            keys.push("Esc".into());
+            false
+        }
+        _ => false,
+    };
+    if enter_here {
+        keys.insert(0, "Enter".into());
+    }
+    let hint = match button {
+        BarButton::Tool(Tool::Move) => "  (drawings or the selection)",
+        BarButton::Tool(Tool::Rect) => "  (Shift: square)",
+        BarButton::Tool(Tool::Ellipse) => "  (Shift: circle)",
+        BarButton::Tool(Tool::Line | Tool::Arrow) => "  (Shift: straight)",
+        BarButton::Tool(Tool::Step) => "  (numbered, with an explanation)",
+        _ => "",
+    };
+    let name = button.name();
+    if keys.is_empty() {
+        format!("{name}{hint}")
+    } else {
+        format!("{name}  {}{hint}", keys.join(", "))
     }
 }
 
@@ -270,6 +428,7 @@ mod tests {
         let bar = edit_bar(
             Rect::from_min_max(pos2(400., 200.), pos2(1400., 700.)),
             screen(),
+            &Toolbar::default(),
         );
         let order: Vec<_> = bar.buttons.iter().map(|(b, _)| *b).collect();
         assert_eq!(
@@ -282,6 +441,7 @@ mod tests {
                 BarButton::Tool(Tool::Arrow),
                 BarButton::Tool(Tool::Pen),
                 BarButton::Tool(Tool::Text),
+                BarButton::Tool(Tool::Step),
                 BarButton::Color,
                 BarButton::Width,
                 BarButton::Undo,
@@ -297,9 +457,55 @@ mod tests {
     }
 
     #[test]
+    fn the_bar_shows_the_arranged_buttons_with_lines_between_kinds() {
+        let mut toolbar = Toolbar::default();
+        for b in [
+            BarButton::Tool(Tool::Move),
+            BarButton::Undo,
+            BarButton::Redo,
+        ] {
+            toolbar.set_shown(b, false);
+        }
+        // Width first, then the arrow before the rectangle.
+        toolbar.move_item(9, 0);
+        toolbar.move_item(5, 2);
+        let sel = Rect::from_min_max(pos2(400., 200.), pos2(1400., 700.));
+        let bar = edit_bar(sel, screen(), &toolbar);
+        let order: Vec<_> = bar.buttons.iter().map(|(b, _)| *b).collect();
+        assert_eq!(
+            &order[..4],
+            [
+                BarButton::Width,
+                BarButton::Tool(Tool::Arrow),
+                BarButton::Tool(Tool::Rect),
+                BarButton::Tool(Tool::Ellipse),
+            ]
+        );
+        assert_eq!(order.len(), 9 + 3);
+        // Width | tools | color | actions.
+        assert_eq!(bar.separators.len(), 3);
+        let right = bar.buttons.last().unwrap().1.max.x;
+        assert!((bar.panel.max.x - right - PADDING).abs() < 0.01);
+    }
+
+    #[test]
+    fn the_toolbar_round_trips_through_the_config_and_heals() {
+        let mut toolbar = Toolbar::default();
+        toolbar.set_shown(BarButton::Tool(Tool::Step), false);
+        toolbar.move_item(10, 1);
+        assert_eq!(Toolbar::from_config(&toolbar.to_config()), toolbar);
+        // Unknown and repeated keys are skipped; missing ones come back.
+        let healed = Toolbar::from_config("redo, -move, banana, redo");
+        assert_eq!(healed.items()[0], (BarButton::Redo, true));
+        assert_eq!(healed.items()[1], (BarButton::Tool(Tool::Move), false));
+        assert_eq!(healed.items().len(), BarButton::ARRANGEABLE.len());
+        assert!(healed.shows(BarButton::Tool(Tool::Step)));
+    }
+
+    #[test]
     fn the_bar_sits_below_the_selection_right_aligned() {
         let sel = Rect::from_min_max(pos2(400., 200.), pos2(1400., 700.));
-        let bar = edit_bar(sel, screen());
+        let bar = edit_bar(sel, screen(), &Toolbar::default());
         assert!(bar.panel.min.y > sel.max.y);
         assert!((bar.panel.max.x - sel.max.x).abs() < 0.01);
     }
@@ -307,7 +513,7 @@ mod tests {
     #[test]
     fn the_bar_goes_above_when_there_is_no_room_below() {
         let sel = Rect::from_min_max(pos2(400., 600.), pos2(1400., 1070.));
-        let bar = edit_bar(sel, screen());
+        let bar = edit_bar(sel, screen(), &Toolbar::default());
         assert!(bar.panel.max.y < sel.min.y);
     }
 
@@ -318,7 +524,7 @@ mod tests {
             Rect::from_min_max(pos2(0., 0.), pos2(30., 30.)),
             Rect::from_min_max(pos2(1890., 1050.), pos2(1920., 1080.)),
         ] {
-            let bar = edit_bar(sel, screen());
+            let bar = edit_bar(sel, screen(), &Toolbar::default());
             assert!(
                 screen().contains_rect(bar.panel),
                 "{sel:?} -> {:?}",
@@ -332,6 +538,7 @@ mod tests {
         let bar = edit_bar(
             Rect::from_min_max(pos2(400., 200.), pos2(1400., 700.)),
             screen(),
+            &Toolbar::default(),
         );
         let copy = bar.rect(BarButton::Copy).unwrap();
         assert_eq!(bar.hit(copy.center()), Some(BarButton::Copy));
@@ -343,6 +550,7 @@ mod tests {
         let bar = edit_bar(
             Rect::from_min_max(pos2(400., 200.), pos2(1400., 700.)),
             screen(),
+            &Toolbar::default(),
         );
         let colors = popover_layout(Popover::Color, 8, &bar, screen(), false);
         assert_eq!(colors.items.len(), 8);
@@ -363,6 +571,7 @@ mod tests {
         let bar = edit_bar(
             Rect::from_min_max(pos2(400., 200.), pos2(1400., 700.)),
             screen(),
+            &Toolbar::default(),
         );
         let few = popover_layout(Popover::Color, 2, &bar, screen(), true);
         assert_eq!(few.items.len(), 2);
@@ -387,7 +596,7 @@ mod tests {
             // Room below only while the editor is closed: above too.
             Rect::from_min_max(pos2(400., 200.), pos2(1400., 800.)),
         ] {
-            let bar = edit_bar(sel, screen());
+            let bar = edit_bar(sel, screen(), &Toolbar::default());
             for kind in [Popover::Color, Popover::Width] {
                 let closed = popover_layout(kind, 8, &bar, screen(), false);
                 let open = popover_layout(kind, 8, &bar, screen(), true);
@@ -407,16 +616,42 @@ mod tests {
 
     #[test]
     fn tooltips_name_the_shortcut() {
+        let keys = Keymap::default();
+        let tip = |b, enter| tooltip(b, enter, &keys);
         assert_eq!(
-            tooltip(BarButton::Tool(Tool::Rect)),
+            tip(BarButton::Tool(Tool::Rect), EnterAction::Copy),
             "Rectangle  R  (Shift: square)"
         );
-        assert_eq!(tooltip(BarButton::Copy), "Copy  Enter");
         assert_eq!(
-            tooltip(BarButton::Tool(Tool::Ellipse)),
-            "Ellipse  E  (Shift: circle)"
+            tip(BarButton::Copy, EnterAction::Copy),
+            "Copy  Enter, Ctrl+C"
         );
-        assert_eq!(tooltip(BarButton::Tool(Tool::Text)), "Text  T");
-        assert_eq!(tooltip(BarButton::Save), "Save  Ctrl+S");
+        assert_eq!(
+            tip(BarButton::Tool(Tool::Text), EnterAction::Copy),
+            "Text  T"
+        );
+        assert_eq!(tip(BarButton::Save, EnterAction::Copy), "Save  Ctrl+S");
+        assert_eq!(
+            tip(BarButton::Save, EnterAction::Save),
+            "Save  Enter, Ctrl+S"
+        );
+        assert_eq!(tip(BarButton::Copy, EnterAction::Save), "Copy  Ctrl+C");
+        assert_eq!(tip(BarButton::Cancel, EnterAction::Copy), "Cancel  Esc");
+        assert_eq!(tip(BarButton::Color, EnterAction::Copy), "Color");
+    }
+
+    #[test]
+    fn tooltips_follow_changed_shortcuts() {
+        let mut keys = Keymap::default();
+        keys.bind(
+            Command::Tool(Tool::Rect),
+            Some(crate::keys::KeyCombo::ctrl(egui::Key::Z)),
+        );
+        let tip = |b| tooltip(b, EnterAction::Copy, &keys);
+        assert_eq!(
+            tip(BarButton::Tool(Tool::Rect)),
+            "Rectangle  Ctrl+Z  (Shift: square)"
+        );
+        assert_eq!(tip(BarButton::Undo), "Undo");
     }
 }

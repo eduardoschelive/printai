@@ -6,7 +6,19 @@ use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, 
 const ICON_SIZE: u32 = 32;
 
 pub struct Tray {
-    _icon: TrayIcon,
+    icon: TrayIcon,
+}
+
+/// The icon's usual hover text.
+pub const TOOLTIP: &str = "printaí";
+
+impl Tray {
+    /// Changes the hover text (e.g. to count down a delayed capture).
+    pub fn set_tooltip(&self, text: &str) {
+        if let Err(e) = self.icon.set_tooltip(Some(text)) {
+            log::warn!("setting the tray tooltip: {e}");
+        }
+    }
 }
 
 /// Builds the tray icon. Must run after the event loop has started.
@@ -23,12 +35,12 @@ pub fn create_tray() -> Result<Tray, String> {
         }
     };
     let tray = TrayIconBuilder::new()
-        .with_tooltip("printaí")
+        .with_tooltip(TOOLTIP)
         .with_icon(icon)
         .build()
         .map_err(|e| format!("creating tray icon: {e}"))?;
 
-    Ok(Tray { _icon: tray })
+    Ok(Tray { icon: tray })
 }
 
 pub fn is_left_click(event: &TrayIconEvent) -> bool {

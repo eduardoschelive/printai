@@ -17,32 +17,40 @@ The name is a Brazilian thing: "printa aí" is roughly "screenshot that".
 Press **PrintScreen** and the screen freezes under a dim overlay. From there:
 
 - **Pick what to capture.** A bar at the top switches between *Area* (drag a rectangle), *Screen* (click a monitor) and *All screens* (everything, laid out like your monitors are). Keys **1**, **2** and **3** do the same.
-- **Draw on it.** Rectangles, ellipses, lines, arrows, a pen and text. Hold **Shift** for squares, circles and straight lines. Lines and arrows bend when you drag their middle handle, and double-clicking any shape lets you write in the middle of it.
+- **Draw on it.** Rectangles, ellipses, lines, arrows, a pen, text and numbered steps (each click places the next number and lets you type what it's about). Hold **Shift** for squares, circles and straight lines. Lines and arrows bend when you drag their middle handle. Double-clicking text edits it, and double-clicking any other shape lets you write in the middle of it, whatever tool you have. Click a drawing with the move tool and **Delete** takes it away.
+- **Arrange the bar.** *Settings > Toolbar* shows, hides and reorders its buttons, and picks the tool a capture starts with.
 - **Make the colors yours.** The colors on offer are yours to arrange in *Settings > Colors*: change, add or remove them (up to 24). Besides them and the 3 widths, the button at the end of each popover holds one color and one width of your own: it opens a color picker (with a hex field and your recent colors) or a width slider right there. They stick around for next time.
-- **Copy or save.** **Enter** or **Ctrl+C** copies to the clipboard (that's the main thing). **Ctrl+S** saves a PNG, **Ctrl+Shift+S** asks where.
+- **Copy or save.** **Enter** copies to the clipboard by default (or saves, or both: your call in Settings), **Ctrl+C** always copies. **Ctrl+S** saves a PNG or JPG, **Ctrl+Shift+S** asks where.
 
 A few other things that turned out to matter:
 
 - Selections can cross monitors, and you can move them around after drawing.
 - Pressing PrintScreen again while the overlay is open grabs a fresh image and keeps your selection.
 - It remembers your last color, width and capture mode.
+- A magnifier by the cursor helps you land on the exact pixel while picking an area.
+- From the tray, a capture can wait a few seconds first, to catch menus that close when you press a key.
 - Win+PrtSc and Alt+PrtSc are left alone, so the Windows ones still work.
 
 ### Shortcuts
 
+These are the defaults; *Settings > Shortcuts* changes any of them (Enter and Esc stay put).
+
 | Key | What it does |
 |---|---|
 | **V** | Move tool: drag drawings, or drag the selection itself |
-| **R**, **E**, **L**, **A**, **P**, **T** | Rectangle, ellipse, line, arrow, pen, text |
+| **R**, **E**, **L**, **A**, **P**, **T**, **S** | Rectangle, ellipse, line, arrow, pen, text, step |
 | **Shift** while drawing | Squares, circles, 45° lines |
+| **1**, **2**, **3** | Area, Screen, All screens |
 | **Ctrl+Z** / **Ctrl+Y** | Undo / redo |
-| **Enter**, **Ctrl+C** | Copy and close |
+| **Delete** | Delete the drawing picked with the move tool |
+| **Enter** | Copy and close (or what you set it to) |
+| **Ctrl+C** | Copy and close |
 | **Ctrl+S** / **Ctrl+Shift+S** | Save / save as |
 | **Esc**, right click | Cancel |
 
 ### Settings
 
-Right click the tray icon and pick *Settings…*. There you can make it start with Windows, choose which mode it opens in, set the default color and width, change the folder screenshots are saved to, and a couple of smaller things. Changes apply right away, there's no save button.
+Right click the tray icon and pick *Settings…*. There you can make it start with Windows, choose which mode it opens in and what Enter does, set the default color and width, arrange the toolbar and the palette, pick the folder, format and file name for saved screenshots, and a couple of smaller things. Changes apply right away, there's no save button.
 
 If you turn on *Start with Windows*, printaí adds its own entry under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` pointing at wherever the `.exe` is right now. So put it somewhere permanent first.
 

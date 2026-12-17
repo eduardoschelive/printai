@@ -7,8 +7,10 @@ use image::RgbaImage;
 use printai_editor::annotation::Style;
 use printai_editor::compose::crop_desktop;
 use printai_editor::desktop::{DeskRect, Desktop};
+use printai_editor::edit_bar::BarButton;
 use printai_editor::menu_ui::{MenuItem, MenuOutcome};
 use printai_editor::menu_window::MenuWindow;
+use printai_editor::options::{EnterAction, ImageFormat};
 use printai_editor::overlay_ui::{Action, CaptureMode, OverlayOutcome};
 use printai_editor::overlay_window::{OverlayWindow, overlay_window_size};
 use printai_editor::session::Session;
@@ -30,6 +32,13 @@ pub enum AppEvent {
     SnippingAnswer(SnippingAnswer),
     /// The folder picker opened from Settings closed (`None`: cancelled).
     SaveFolderPicked(Option<PathBuf>),
+    /// A delayed capture (number `id`) has `left` seconds to go.
+    DelayTick {
+        id: u64,
+        left: u32,
+    },
+    /// A delayed capture's wait is over.
+    DelayDone(u64),
 }
 
 pub enum SnippingAnswer {
@@ -165,6 +174,9 @@ pub struct App {
     autostart: bool,
     /// The folder picker is open; don't open a second one.
     picking_folder: bool,
+    /// Counts delayed captures; only the latest one's ticks count, and
+    /// PrintScreen calls a pending one off.
+    delay_id: u64,
 }
 
 impl App {
@@ -189,6 +201,7 @@ impl App {
             snipping_conflict: false,
             autostart: false,
             picking_folder: false,
+            delay_id: 0,
         }
     }
 
@@ -236,7 +249,41 @@ impl App {
 
     /// PrintScreen: opens the selection, or refreshes the frozen capture when
     /// the selection is already open.
+    /// A capture asked for from the tray: after the delay set in Settings,
+    /// counted down in the tray icon's hover text.
+    fn capture_from_tray(&mut self, event_loop: &ActiveEventLoop) {
+        let seconds = self.config.tray_delay;
+        if seconds == 0 || self.session.is_some() {
+            self.on_printscreen(event_loop);
+            return;
+        }
+        self.delay_id += 1;
+        let (id, proxy) = (self.delay_id, self.proxy.clone());
+        let spawned = std::thread::Builder::new()
+            .name("capture-delay".into())
+            .spawn(move || {
+                for left in (1..=seconds).rev() {
+                    let _ = proxy.send_event(AppEvent::DelayTick { id, left });
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                }
+                let _ = proxy.send_event(AppEvent::DelayDone(id));
+            });
+        if let Err(e) = spawned {
+            log::error!("starting the capture delay: {e}");
+            self.on_printscreen(event_loop);
+        }
+    }
+
+    /// Ends a pending delayed capture's countdown.
+    fn cancel_delay(&mut self) {
+        self.delay_id += 1;
+        if let Some(tray) = &self.tray {
+            tray.set_tooltip(tray::TOOLTIP);
+        }
+    }
+
     fn on_printscreen(&mut self, event_loop: &ActiveEventLoop) {
+        self.cancel_delay();
         if self.session.is_some() {
             self.recapture();
         } else {
@@ -295,6 +342,17 @@ impl App {
         );
         self.desk.set_custom(self.config.custom);
         self.desk.set_palette(self.config.palette.clone());
+        self.desk.set_toolbar(self.config.toolbar.clone());
+        self.desk.set_enter_action(self.config.enter_action);
+        self.desk.set_keymap(self.config.keymap.clone());
+        self.desk.set_magnifier(self.config.magnifier);
+        if self
+            .config
+            .toolbar
+            .shows(BarButton::Tool(self.config.start_tool))
+        {
+            self.desk.set_tool(self.config.start_tool);
+        }
         self.desk.set_style(initial_style(&self.config));
         self.desk.set_show_hints(self.config.show_hints);
         let now = self.now();
@@ -388,6 +446,13 @@ impl App {
     /// Exports `rect` of the desktop (the monitors it touches, cut together,
     /// with the drawings burned in) the way `action` says.
     fn finish(&mut self, rect: DeskRect, action: Action) {
+        // Enter does what the user set; "both" is a save that also copies.
+        let (action, copy_on_save) = match (action, self.config.enter_action) {
+            (Action::Enter, EnterAction::Copy) => (Action::Copy, self.config.copy_on_save),
+            (Action::Enter, EnterAction::Save) => (Action::Save, self.config.copy_on_save),
+            (Action::Enter, EnterAction::CopyAndSave) => (Action::Save, true),
+            (action, _) => (action, self.config.copy_on_save),
+        };
         let positions: Vec<(i32, i32)> = self
             .overlays
             .iter()
@@ -404,7 +469,7 @@ impl App {
                 };
                 (Some(rect), Some(toast))
             }
-            Action::SaveAs => (None, None),
+            Action::SaveAs | Action::Enter => (None, None),
         };
         let Some(captures) = self.close_selection(flash, toast) else {
             return;
@@ -416,7 +481,9 @@ impl App {
             .collect();
         let target = ExportTarget {
             save_dir: save_folder(&self.config),
-            copy_on_save: self.config.copy_on_save,
+            copy_on_save,
+            file_name: self.config.file_name.clone(),
+            format: self.config.format,
         };
         let spawned = std::thread::Builder::new()
             .name("export".into())
@@ -524,7 +591,7 @@ impl App {
 
     fn menu_chose(&mut self, event_loop: &ActiveEventLoop, item: MenuItem) {
         match item {
-            MenuItem::Take => self.on_printscreen(event_loop),
+            MenuItem::Take => self.capture_from_tray(event_loop),
             MenuItem::Settings => self.open_settings(event_loop),
             MenuItem::FixConflict => self.ask_about_snipping(),
             MenuItem::Quit => event_loop.exit(),
@@ -578,6 +645,20 @@ impl App {
             version: env!("CARGO_PKG_VERSION").into(),
             custom: self.config.custom,
             palette: self.config.palette.clone(),
+            toolbar: self.config.toolbar.clone(),
+            start_tool: self.config.start_tool,
+            enter_action: self.config.enter_action,
+            tray_delay: self.config.tray_delay,
+            magnifier: self.config.magnifier,
+            format: self.config.format,
+            file_name: self.config.file_name.clone(),
+            keymap: self.config.keymap.clone(),
+            file_name_example: save::screenshot_file_name(
+                &self.config.file_name,
+                chrono::Local::now().naive_local(),
+                0,
+                self.config.format,
+            ),
         }
     }
 
@@ -668,6 +749,33 @@ impl App {
             }
             SettingsAction::SetRememberStyle(on) => config.remember_style = on,
             SettingsAction::SetCopyOnSave(on) => config.copy_on_save = on,
+            SettingsAction::SetToolbarShown(button, on) => config.toolbar.set_shown(button, on),
+            SettingsAction::MoveToolbarItem(from, to) => config.toolbar.move_item(from, to),
+            SettingsAction::ResetToolbar => config.toolbar = Default::default(),
+            SettingsAction::SetStartTool(tool) => config.start_tool = tool,
+            SettingsAction::SetEnterAction(action) => config.enter_action = action,
+            SettingsAction::SetTrayDelay(seconds) => config.tray_delay = seconds,
+            SettingsAction::SetMagnifier(on) => config.magnifier = on,
+            SettingsAction::SetFormat(format) => config.format = format,
+            SettingsAction::SetFileName(name) => config.file_name = name,
+            SettingsAction::OpenLogFolder => {
+                if let Some(dir) = self.config_path.as_deref().and_then(|p| p.parent()) {
+                    platform::open_folder(dir);
+                }
+            }
+            SettingsAction::SetShortcut(command, combo) => {
+                config.keymap.bind(command, combo);
+            }
+            SettingsAction::ResetShortcuts => config.keymap = Default::default(),
+            SettingsAction::ResetSettings => {
+                // Only printaí's own file: Start with Windows lives in the
+                // registry and keeps its switch.
+                *config = Config {
+                    snipping_prompt_dismissed: config.snipping_prompt_dismissed,
+                    ..Config::default()
+                };
+                log::info!("settings reset");
+            }
         }
         if self.config != before {
             self.store_config();
@@ -717,6 +825,9 @@ impl App {
 struct ExportTarget {
     save_dir: Option<PathBuf>,
     copy_on_save: bool,
+    /// How saved files are named, and their format.
+    file_name: String,
+    format: ImageFormat,
 }
 
 /// Runs on a worker thread: copies or saves the finished image.
@@ -728,7 +839,7 @@ fn export(image: &RgbaImage, action: Action, target: &ExportTarget) {
         }
     };
     match action {
-        Action::Copy => copy(image),
+        Action::Copy | Action::Enter => copy(image),
         Action::Save => {
             if target.copy_on_save {
                 copy(image);
@@ -737,17 +848,18 @@ fn export(image: &RgbaImage, action: Action, target: &ExportTarget) {
                 log::error!("no folder to save the screenshot in");
                 return;
             };
-            match save::save_png(image, dir, now) {
+            match save::save_image(image, dir, &target.file_name, target.format, now) {
                 Ok(path) => log::info!("saved {}", path.display()),
                 Err(e) => log::error!("saving screenshot to {}: {e}", dir.display()),
             }
         }
         Action::SaveAs => {
-            let name = save::screenshot_file_name(now, 0);
-            let Some(path) = save::ask_save_path(target.save_dir.as_deref(), &name) else {
+            let name = save::screenshot_file_name(&target.file_name, now, 0, target.format);
+            let dir = target.save_dir.as_deref();
+            let Some(path) = save::ask_save_path(dir, &name, target.format) else {
                 return; // The user closed the dialog.
             };
-            match save::save_png_to(image, &path) {
+            match save::save_image_to(image, &path) {
                 Ok(()) => log::info!("saved {}", path.display()),
                 Err(e) => log::error!("saving screenshot to {}: {e}", path.display()),
             }
@@ -787,7 +899,19 @@ impl ApplicationHandler<AppEvent> for App {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: AppEvent) {
         match event {
             AppEvent::PrintScreen => self.on_printscreen(event_loop),
-            AppEvent::Tray(e) if tray::is_left_click(&e) => self.on_printscreen(event_loop),
+            AppEvent::Tray(e) if tray::is_left_click(&e) => self.capture_from_tray(event_loop),
+            AppEvent::DelayTick { id, left } => {
+                if id == self.delay_id
+                    && let Some(tray) = &self.tray
+                {
+                    tray.set_tooltip(&format!("printaí: capturing in {left}…"));
+                }
+            }
+            AppEvent::DelayDone(id) => {
+                if id == self.delay_id {
+                    self.on_printscreen(event_loop);
+                }
+            }
             AppEvent::Tray(e) => {
                 if let Some((cursor, icon)) = tray::right_click_at(&e) {
                     self.open_menu(event_loop, cursor, icon);

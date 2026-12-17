@@ -7,9 +7,12 @@
 
 use crate::anim::{Tween, ease_in_out_cubic, progress};
 use crate::annotation::{
-    Annotation, Custom, MANY_COLORS, MAX_COLORS, Palette, Shape as Drawn, Style, WIDTHS,
+    Annotation, Custom, MANY_COLORS, MAX_COLORS, Palette, Shape as Drawn, Style, Tool, WIDTHS,
 };
+use crate::edit_bar::{BarButton, Toolbar};
 use crate::fonts::TEXT_FAMILY;
+use crate::keys::{Command, KeyCombo, Keymap};
+use crate::options::{EnterAction, ImageFormat, TRAY_DELAYS, file_name_problem};
 use crate::overlay_ui::CaptureMode;
 use crate::picker::{self, Hsv};
 use egui::{
@@ -60,6 +63,8 @@ const CONTENT_TIME: f32 = 0.22;
 const HOVER_TIME: f32 = 0.12;
 const SWITCH_TIME: f32 = 0.18;
 const CHOICE_TIME: f32 = 0.22;
+/// How long a reset button waits for its second click, in seconds.
+const CONFIRM_TIME: f64 = 3.0;
 
 const AUTHOR: &str = env!("CARGO_PKG_AUTHORS");
 const AUTHOR_PROFILE: &str = "https://github.com/eduardoschelive";
@@ -72,16 +77,20 @@ pub enum Section {
     General,
     Capture,
     Drawing,
+    Toolbar,
+    Shortcuts,
     Colors,
     Saving,
     About,
 }
 
 impl Section {
-    pub const ALL: [Section; 6] = [
+    pub const ALL: [Section; 8] = [
         Self::General,
         Self::Capture,
         Self::Drawing,
+        Self::Toolbar,
+        Self::Shortcuts,
         Self::Colors,
         Self::Saving,
         Self::About,
@@ -92,6 +101,8 @@ impl Section {
             Self::General => "General",
             Self::Capture => "Capture",
             Self::Drawing => "Drawing",
+            Self::Toolbar => "Toolbar",
+            Self::Shortcuts => "Shortcuts",
             Self::Colors => "Colors",
             Self::Saving => "Saving",
             Self::About => "About",
@@ -119,6 +130,20 @@ pub struct SettingsModel {
     pub custom: Custom,
     /// The colors offered while drawing.
     pub palette: Palette,
+    /// The editing bar's buttons and their order.
+    pub toolbar: Toolbar,
+    /// The tool a capture starts with.
+    pub start_tool: Tool,
+    pub enter_action: EnterAction,
+    /// Seconds to wait before a capture from the tray.
+    pub tray_delay: u32,
+    pub magnifier: bool,
+    pub format: ImageFormat,
+    /// The file name pattern, and a name it gives now.
+    pub file_name: String,
+    pub file_name_example: String,
+    /// The capture's shortcuts.
+    pub keymap: Keymap,
 }
 
 /// What the user asked for; the app applies it.
@@ -153,6 +178,27 @@ pub enum SettingsAction {
     RemovePaletteColor(usize),
     /// Back to the built-in palette.
     ResetPalette,
+    /// Show or hide a button of the editing bar.
+    SetToolbarShown(BarButton, bool),
+    /// Move the editing bar's item `from` to `to`.
+    MoveToolbarItem(usize, usize),
+    /// Back to the bar's built-in buttons and order.
+    ResetToolbar,
+    SetStartTool(Tool),
+    SetEnterAction(EnterAction),
+    SetTrayDelay(u32),
+    SetMagnifier(bool),
+    SetFormat(ImageFormat),
+    /// A new file name pattern (only valid ones are sent).
+    SetFileName(String),
+    /// Open the folder with the log file.
+    OpenLogFolder,
+    /// Everything back to how printaí came.
+    ResetSettings,
+    /// Give a command a key combination, or take it away.
+    SetShortcut(Command, Option<KeyCombo>),
+    /// Back to the built-in shortcuts.
+    ResetShortcuts,
 }
 
 /// The on/off settings.
@@ -162,6 +208,7 @@ pub enum Switch {
     ShowHints,
     RememberStyle,
     CopyOnSave,
+    Magnifier,
 }
 
 impl Switch {
@@ -171,6 +218,7 @@ impl Switch {
             Self::ShowHints => SettingsAction::SetShowHints(on),
             Self::RememberStyle => SettingsAction::SetRememberStyle(on),
             Self::CopyOnSave => SettingsAction::SetCopyOnSave(on),
+            Self::Magnifier => SettingsAction::SetMagnifier(on),
         }
     }
 }
@@ -185,7 +233,17 @@ pub enum Control {
     Buttons(Vec<(&'static str, Option<SettingsAction>)>),
     /// A calm "all good" line.
     Status(&'static str),
-    StartMode(Option<CaptureMode>),
+    /// A few side-by-side options, one of them (the index) chosen.
+    Choice(Choice, usize),
+    /// The editing bar's buttons in order, each shown or not, and the tool
+    /// a capture starts with.
+    Toolbar(Vec<(BarButton, bool)>, Tool, Keymap),
+    /// Every command with its shortcut, to change.
+    Shortcuts(Keymap),
+    /// The file name pattern, and a name it gives now.
+    FileName(String, String),
+    /// A button that asks for a second click before acting.
+    Confirm(&'static str, SettingsAction),
     /// The chosen color, the custom one, and the palette's.
     Colors(Color32, Option<Color32>, Vec<Color32>),
     /// The palette to edit: a grid of its colors, a tile to add one, and how
@@ -233,6 +291,60 @@ fn palette_height(colors: usize) -> f32 {
 }
 
 const START_MODES: [&str; 4] = ["Last used", "Area", "Screen", "All screens"];
+const ENTER_ACTIONS: [&str; 3] = ["Copy", "Save", "Both"];
+const TRAY_DELAY_LABELS: [&str; 4] = ["Off", "3 s", "5 s", "10 s"];
+const FORMATS: [&str; 2] = ["PNG", "JPG"];
+const FILE_NAME_WIDTH: f32 = 250.0;
+/// The toolbar list: a header line, then one line per button.
+const TOOLBAR_HEADER: f32 = 26.0;
+const TOOLBAR_ITEM: f32 = 30.0;
+
+/// The shortcuts list: a header, two columns of lines, a note under them.
+const SHORTCUT_LINE: f32 = 38.0;
+const SHORTCUTS_HEIGHT: f32 =
+    TOOLBAR_HEADER + Command::ALL.len().div_ceil(2) as f32 * SHORTCUT_LINE + 28.0;
+
+fn toolbar_height(items: usize) -> f32 {
+    TOOLBAR_HEADER + items as f32 * TOOLBAR_ITEM
+}
+
+/// The segmented choices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Choice {
+    StartMode,
+    EnterAction,
+    TrayDelay,
+    Format,
+}
+
+impl Choice {
+    fn labels(self) -> &'static [&'static str] {
+        match self {
+            Self::StartMode => &START_MODES,
+            Self::EnterAction => &ENTER_ACTIONS,
+            Self::TrayDelay => &TRAY_DELAY_LABELS,
+            Self::Format => &FORMATS,
+        }
+    }
+
+    fn cell_width(self) -> f32 {
+        match self {
+            Self::StartMode => 84.0,
+            _ => 64.0,
+        }
+    }
+
+    fn action(self, i: usize) -> SettingsAction {
+        match self {
+            Self::StartMode => {
+                SettingsAction::SetStartMode(i.checked_sub(1).map(|m| CaptureMode::ALL[m]))
+            }
+            Self::EnterAction => SettingsAction::SetEnterAction(EnterAction::ALL[i]),
+            Self::TrayDelay => SettingsAction::SetTrayDelay(TRAY_DELAYS[i]),
+            Self::Format => SettingsAction::SetFormat(ImageFormat::ALL[i]),
+        }
+    }
+}
 const BUTTON_WIDTH: f32 = 88.0;
 
 impl Control {
@@ -242,7 +354,13 @@ impl Control {
             Self::Button(..) | Self::Link(..) => vec2(BUTTON_WIDTH, 32.0),
             Self::Buttons(buttons) => vec2(buttons.len() as f32 * BUTTON_WIDTH, 32.0),
             Self::Status(_) => vec2(140.0, 24.0),
-            Self::StartMode(_) => vec2(START_MODES.len() as f32 * 84.0, 34.0),
+            Self::Choice(choice, _) => {
+                vec2(choice.labels().len() as f32 * choice.cell_width(), 34.0)
+            }
+            Self::Toolbar(items, ..) => vec2(row_width, toolbar_height(items.len())),
+            Self::Shortcuts(_) => vec2(row_width, SHORTCUTS_HEIGHT),
+            Self::FileName(..) => vec2(FILE_NAME_WIDTH, 32.0),
+            Self::Confirm(..) => vec2(BUTTON_WIDTH, 32.0),
             Self::Colors(_, _, colors) => {
                 let (columns, lines) = color_lines(colors.len());
                 vec2(
@@ -260,6 +378,8 @@ impl Control {
         match self {
             Self::Preview(_) => PREVIEW_HEIGHT,
             Self::Palette(colors) => palette_height(colors.len()) + 16.0,
+            Self::Toolbar(items, ..) => toolbar_height(items.len()) + 8.0,
+            Self::Shortcuts(_) => SHORTCUTS_HEIGHT + 8.0,
             _ => ROW_HEIGHT,
         }
     }
@@ -308,12 +428,47 @@ pub fn rows(section: Section, model: &SettingsModel) -> Vec<Row> {
             row(
                 "Open in",
                 "The mode a capture starts in.",
-                Control::StartMode(model.start_mode),
+                Control::Choice(
+                    Choice::StartMode,
+                    model.start_mode.map_or(0, |mode| {
+                        1 + CaptureMode::ALL
+                            .iter()
+                            .position(|m| *m == mode)
+                            .unwrap_or(0)
+                    }),
+                ),
+            ),
+            row(
+                "Enter key",
+                "What Enter does with the selection.",
+                Control::Choice(
+                    Choice::EnterAction,
+                    EnterAction::ALL
+                        .iter()
+                        .position(|a| *a == model.enter_action)
+                        .unwrap_or(0),
+                ),
+            ),
+            row(
+                "Tray delay",
+                "Wait before a capture from the tray, to catch menus.",
+                Control::Choice(
+                    Choice::TrayDelay,
+                    TRAY_DELAYS
+                        .iter()
+                        .position(|d| *d == model.tray_delay)
+                        .unwrap_or(0),
+                ),
             ),
             row(
                 "Hints",
                 "Tips along the bottom while you capture.",
                 Control::Switch(Switch::ShowHints, model.show_hints),
+            ),
+            row(
+                "Magnifier",
+                "Zoom in by the cursor while you pick an area.",
+                Control::Switch(Switch::Magnifier, model.magnifier),
             ),
         ],
         Section::Drawing => vec![
@@ -338,6 +493,16 @@ pub fn rows(section: Section, model: &SettingsModel) -> Vec<Row> {
             ),
             row("", "", Control::Preview(model.style)),
         ],
+        Section::Toolbar => vec![row(
+            "",
+            "",
+            Control::Toolbar(
+                model.toolbar.items().to_vec(),
+                model.start_tool,
+                model.keymap.clone(),
+            ),
+        )],
+        Section::Shortcuts => vec![row("", "", Control::Shortcuts(model.keymap.clone()))],
         Section::Colors => vec![
             row("", "", Control::Palette(model.palette.colors().to_vec())),
             row(
@@ -367,6 +532,22 @@ pub fn rows(section: Section, model: &SettingsModel) -> Vec<Row> {
                 "Save also puts the image on the clipboard.",
                 Control::Switch(Switch::CopyOnSave, model.copy_on_save),
             ),
+            row(
+                "Format",
+                "JPG files are smaller; PNG keeps every pixel.",
+                Control::Choice(
+                    Choice::Format,
+                    ImageFormat::ALL
+                        .iter()
+                        .position(|f| *f == model.format)
+                        .unwrap_or(0),
+                ),
+            ),
+            row(
+                "File name",
+                format!("{{date}} and {{time}} fill in: {}", model.file_name_example),
+                Control::FileName(model.file_name.clone(), model.file_name_example.clone()),
+            ),
         ],
         Section::About => vec![
             row("Made by", AUTHOR, Control::Link("GitHub", AUTHOR_PROFILE)),
@@ -374,6 +555,16 @@ pub fn rows(section: Section, model: &SettingsModel) -> Vec<Row> {
                 "Source code",
                 REPOSITORY.trim_start_matches("https://"),
                 Control::Link("Open", REPOSITORY),
+            ),
+            row(
+                "Log file",
+                "Where printaí notes what went wrong.",
+                Control::Buttons(vec![("Open", Some(SettingsAction::OpenLogFolder))]),
+            ),
+            row(
+                "Reset settings",
+                "Everything back to how printaí came.",
+                Control::Confirm("Reset", SettingsAction::ResetSettings),
             ),
         ],
     }
@@ -420,7 +611,7 @@ pub fn segments(rect: Rect, n: usize) -> Vec<Rect> {
 }
 
 /// The sidebar's items, indexed by `Section as usize`.
-pub fn sidebar(screen: Rect) -> [(Section, Rect); 6] {
+pub fn sidebar(screen: Rect) -> [(Section, Rect); 8] {
     Section::ALL.map(|section| {
         // The first label sits level with the section heading.
         let top = screen.top() + TITLE_HEIGHT + 28.0;
@@ -473,6 +664,13 @@ pub struct SettingsState {
     shown_at: Option<f64>,
     /// The custom color or width being changed, from its button.
     editor: Option<Editor>,
+    /// The toolbar item being dragged to a new place: where it was, and how
+    /// far below its top it was grabbed.
+    toolbar_drag: Option<(usize, f32)>,
+    /// The shortcut waiting for its new keys, and what the last change did
+    /// (a key that moved from another command, a key that can't be used).
+    listening: Option<Command>,
+    shortcut_note: Option<String>,
 }
 
 /// An open color or width editor.
@@ -552,6 +750,9 @@ impl Default for SettingsState {
             mark: Tween::new(0.0).with_easing(ease_in_out_cubic),
             shown_at: None,
             editor: None,
+            toolbar_drag: None,
+            listening: None,
+            shortcut_note: None,
         }
     }
 }
@@ -567,6 +768,8 @@ impl SettingsState {
             self.mark.set(section as usize as f32, now, MARK_TIME);
             self.shown_at = Some(now);
             self.editor = None;
+            self.listening = None;
+            self.shortcut_note = None;
         }
     }
 }
@@ -628,18 +831,37 @@ pub fn settings_ui(
         }
         let id = Id::unique(("settings", state.section as usize, i));
         paint_row_text(&content, row, at, shift);
-        if let Some(action) = control_ui(
-            ui,
-            &content,
-            id,
-            &row.control,
-            at.control,
-            shift,
-            now,
-            &mut state.editor,
-        ) {
-            actions.push(action);
-        }
+        let action = match &row.control {
+            Control::Toolbar(items, start, keys) => toolbar_ui(
+                ui,
+                &content,
+                id,
+                (items, *start, keys),
+                at.control,
+                &mut state.toolbar_drag,
+            ),
+            Control::Shortcuts(keys) => shortcuts_ui(
+                ui,
+                &content,
+                id,
+                keys,
+                at.control,
+                &mut state.listening,
+                &mut state.shortcut_note,
+            ),
+            Control::FileName(pattern, _) => file_name_ui(ui, &content, id, pattern, at.control),
+            control => control_ui(
+                ui,
+                &content,
+                id,
+                control,
+                at.control,
+                shift,
+                now,
+                &mut state.editor,
+            ),
+        };
+        actions.extend(action);
     }
     if state.section == Section::About {
         content.text(
@@ -1027,6 +1249,474 @@ fn editor_button(
     response
 }
 
+/// Where the toolbar list's lines and columns are.
+pub struct ToolbarLayout {
+    pub reset: Rect,
+    /// One line per item, top to bottom.
+    pub lines: Vec<Rect>,
+    /// Columns: the "starts with" dot and the shown switch, as x centers.
+    pub start_x: f32,
+    pub switch_x: f32,
+}
+
+pub fn toolbar_layout(rect: Rect, items: usize) -> ToolbarLayout {
+    let lines = (0..items)
+        .map(|i| {
+            Rect::from_min_size(
+                pos2(
+                    rect.left(),
+                    rect.top() + TOOLBAR_HEADER + i as f32 * TOOLBAR_ITEM,
+                ),
+                vec2(rect.width(), TOOLBAR_ITEM),
+            )
+        })
+        .collect();
+    ToolbarLayout {
+        reset: Rect::from_min_size(rect.left_top() + vec2(112.0, 0.0), vec2(44.0, 18.0)),
+        lines,
+        start_x: rect.right() - 110.0,
+        switch_x: rect.right() - 26.0,
+    }
+}
+
+/// `button`'s shortcut as `keys` sets it, if it has one.
+fn shortcut_label(button: BarButton, keys: &Keymap) -> String {
+    let command = match button {
+        BarButton::Tool(tool) => Command::Tool(tool),
+        BarButton::Undo => Command::Undo,
+        BarButton::Redo => Command::Redo,
+        _ => return String::new(),
+    };
+    keys.combo(command).map(KeyCombo::label).unwrap_or_default()
+}
+
+/// The editing bar's buttons as a list: drag one by its line to move it,
+/// switch it on or off, and pick the tool a capture starts with.
+fn toolbar_ui(
+    ui: &egui::Ui,
+    painter: &Painter,
+    id: Id,
+    (items, start, keys): (&[(BarButton, bool)], Tool, &Keymap),
+    rect: Rect,
+    drag: &mut Option<(usize, f32)>,
+) -> Option<SettingsAction> {
+    let layout = toolbar_layout(rect, items.len());
+    let small = FontId::proportional(12.0);
+    let header_y = rect.top() + 9.0;
+    painter.text(
+        pos2(rect.left(), header_y),
+        Align2::LEFT_CENTER,
+        "Drag to reorder.",
+        small.clone(),
+        TEXT_MUTED,
+    );
+    let mut action = None;
+    let reset = clickable(ui, id.with("reset"), layout.reset);
+    let t = hover(ui, id.with("reset"), &reset);
+    painter.text(
+        pos2(layout.reset.left(), header_y),
+        Align2::LEFT_CENTER,
+        "Reset",
+        small.clone(),
+        lerp_color(ICON_TOP, TEXT, t),
+    );
+    if reset.clicked() {
+        action = Some(SettingsAction::ResetToolbar);
+    }
+    painter.text(
+        pos2(layout.start_x, header_y),
+        Align2::CENTER_CENTER,
+        "Starts with",
+        small.clone(),
+        TEXT_MUTED,
+    );
+    painter.text(
+        pos2(layout.switch_x, header_y),
+        Align2::CENTER_CENTER,
+        "Shown",
+        small,
+        TEXT_MUTED,
+    );
+
+    // While dragging, the line under the pointer is where the item lands.
+    let pointer = ui.input(|i| i.pointer.interact_pos());
+    let list_top = rect.top() + TOOLBAR_HEADER;
+    let last = items.len().saturating_sub(1);
+    let target = drag.zip(pointer).map(|((from, grab), p)| {
+        let slot = ((p.y - grab - list_top) / TOOLBAR_ITEM).round();
+        (from, slot.clamp(0.0, last as f32) as usize)
+    });
+    for (i, ((button, shown), line)) in items.iter().zip(&layout.lines).enumerate() {
+        let id = id.with(("item", i));
+        // Where this line is drawn: others make room for the dragged one.
+        let slot = match target {
+            Some((from, _)) if i == from => None,
+            Some((from, to)) if from < to && i > from && i <= to => Some(i - 1),
+            Some((from, to)) if to < from && i >= to && i < from => Some(i + 1),
+            _ => Some(i),
+        };
+        let drawn = match (slot, pointer, *drag) {
+            (Some(slot), _, _) => {
+                line.translate(vec2(0.0, (slot as f32 - i as f32) * TOOLBAR_ITEM))
+            }
+            (None, Some(p), Some((_, grab))) => {
+                let top = (p.y - grab).clamp(list_top, list_top + last as f32 * TOOLBAR_ITEM);
+                Rect::from_min_size(pos2(line.left(), top), line.size())
+            }
+            _ => *line,
+        };
+        let controls_left = layout.start_x - 30.0;
+        let grip = Rect::from_min_max(line.min, pos2(controls_left, line.max.y));
+        let response = ui
+            .interact(grip, id.with("grip"), Sense::drag())
+            .on_hover_cursor(CursorIcon::Grab);
+        if response.drag_started()
+            && let Some(p) = response.interact_pointer_pos()
+        {
+            *drag = Some((i, p.y - line.top()));
+        }
+        let dragging = drag.is_some_and(|(from, _)| from == i);
+        if response.drag_stopped() {
+            if let Some((from, to)) = target.filter(|(from, to)| from != to && *from == i) {
+                action = Some(SettingsAction::MoveToolbarItem(from, to));
+            }
+            *drag = None;
+        }
+        let lit = hover(ui, id.with("grip"), &response).max(f32::from(u8::from(dragging)));
+        if dragging {
+            painter.add(
+                egui::epaint::Shadow {
+                    offset: [0, 4],
+                    blur: 14,
+                    spread: 0,
+                    color: Color32::from_black_alpha(120),
+                }
+                .as_shape(drawn.shrink2(vec2(0.0, 1.0)), 8),
+            );
+            painter.rect_filled(drawn.shrink2(vec2(0.0, 1.0)), 8.0, SURFACE_HOVER);
+        } else if lit > 0.0 {
+            painter.rect_filled(
+                drawn.shrink2(vec2(0.0, 1.0)),
+                8.0,
+                SURFACE.gamma_multiply(lit),
+            );
+        }
+        // Grip dots, icon, name, shortcut.
+        for (dx, dy) in [
+            (0.0, -4.0),
+            (0.0, 0.0),
+            (0.0, 4.0),
+            (4.0, -4.0),
+            (4.0, 0.0),
+            (4.0, 4.0),
+        ] {
+            painter.circle_filled(
+                pos2(drawn.left() + 10.0 + dx, drawn.center().y + dy),
+                1.2,
+                TEXT_MUTED.gamma_multiply(0.7),
+            );
+        }
+        let ink = if *shown { TEXT } else { TEXT_MUTED };
+        let icon = Rect::from_center_size(
+            pos2(drawn.left() + 38.0, drawn.center().y),
+            vec2(16.0, 16.0),
+        );
+        crate::overlay_ui::paint_bar_icon(painter, *button, icon, ink, Style::default(), 1.0);
+        painter.text(
+            pos2(drawn.left() + 58.0, drawn.center().y),
+            Align2::LEFT_CENTER,
+            button.name(),
+            FontId::proportional(13.5),
+            ink,
+        );
+        painter.text(
+            pos2(drawn.left() + 190.0, drawn.center().y),
+            Align2::LEFT_CENTER,
+            shortcut_label(*button, keys),
+            FontId::proportional(12.0),
+            TEXT_MUTED,
+        );
+        if dragging {
+            continue;
+        }
+
+        // The tool a capture starts with: a dot, for shown tools.
+        if let BarButton::Tool(tool) = button {
+            let dot =
+                Rect::from_center_size(pos2(layout.start_x, line.center().y), vec2(24.0, 24.0));
+            let c = pos2(layout.start_x, drawn.center().y);
+            if *shown {
+                let response = clickable(ui, id.with("start"), dot);
+                let t = hover(ui, id.with("start"), &response);
+                let on = *tool == start;
+                painter.circle_stroke(
+                    c,
+                    7.0,
+                    Stroke::new(
+                        1.5,
+                        lerp_color(
+                            TRACK_OFF,
+                            if on { ACCENT } else { TEXT_MUTED },
+                            t.max(f32::from(u8::from(on))),
+                        ),
+                    ),
+                );
+                if on {
+                    painter.circle_filled(c, 4.0, ACCENT);
+                }
+                if response.clicked() && !on {
+                    action = Some(SettingsAction::SetStartTool(*tool));
+                }
+            } else {
+                painter.circle_stroke(c, 7.0, Stroke::new(1.0, DIVIDER));
+            }
+        }
+
+        // Shown or not.
+        let track =
+            Rect::from_center_size(pos2(layout.switch_x, line.center().y), vec2(32.0, 18.0));
+        let response = clickable(ui, id.with("shown"), track.expand(4.0));
+        let on = ease_in_out_cubic(ui.ctx().animate_bool_with_time(
+            id.with("shown"),
+            *shown,
+            SWITCH_TIME,
+        ));
+        let track = track.translate(vec2(0.0, drawn.center().y - line.center().y));
+        painter.rect_filled(track, 9.0, lerp_color(TRACK_OFF, ACCENT, on));
+        let knob = pos2(
+            lerp(track.left() + 9.0..=track.right() - 9.0, on),
+            track.center().y,
+        );
+        painter.circle_filled(knob, 6.5, Color32::WHITE);
+        if response.clicked() {
+            action = Some(SettingsAction::SetToolbarShown(*button, !*shown));
+        }
+    }
+    if drag.is_some() {
+        ui.ctx().request_repaint();
+    }
+    action
+}
+
+/// Where the shortcut list's key buttons are, by command (`Command::ALL`
+/// order: the first half in the left column).
+pub fn shortcut_buttons(rect: Rect) -> Vec<Rect> {
+    let half = Command::ALL.len().div_ceil(2);
+    let column = (rect.width() - 32.0) / 2.0;
+    (0..Command::ALL.len())
+        .map(|i| {
+            let (col, line) = (i / half, i % half);
+            let right = rect.left() + column + col as f32 * (column + 32.0);
+            let top = rect.top() + TOOLBAR_HEADER + line as f32 * SHORTCUT_LINE + 4.0;
+            Rect::from_min_max(pos2(right - 118.0, top), pos2(right, top + 30.0))
+        })
+        .collect()
+}
+
+/// Every command with its shortcut: click one, press the new keys
+/// (Backspace clears it, Esc keeps it). A key another command had moves
+/// over, and the note says so.
+fn shortcuts_ui(
+    ui: &egui::Ui,
+    painter: &Painter,
+    id: Id,
+    keys: &Keymap,
+    rect: Rect,
+    listening: &mut Option<Command>,
+    note: &mut Option<String>,
+) -> Option<SettingsAction> {
+    let mut action = None;
+    let small = FontId::proportional(12.0);
+    let header_y = rect.top() + 9.0;
+    painter.text(
+        pos2(rect.left(), header_y),
+        Align2::LEFT_CENTER,
+        "Click one, then press the new keys.",
+        small.clone(),
+        TEXT_MUTED,
+    );
+    let reset_rect = Rect::from_min_size(rect.left_top() + vec2(214.0, 0.0), vec2(44.0, 18.0));
+    let reset = clickable(ui, id.with("reset"), reset_rect);
+    let t = hover(ui, id.with("reset"), &reset);
+    painter.text(
+        pos2(reset_rect.left(), header_y),
+        Align2::LEFT_CENTER,
+        "Reset",
+        small,
+        lerp_color(ICON_TOP, TEXT, t),
+    );
+    if reset.clicked() {
+        *listening = None;
+        *note = None;
+        action = Some(SettingsAction::ResetShortcuts);
+    }
+
+    // The keys pressed for the shortcut being set.
+    if let Some(command) = *listening {
+        let events = ui.input(|i| i.events.clone());
+        for event in &events {
+            let Some(combo) = KeyCombo::from_event(event) else {
+                continue;
+            };
+            let plain = !(combo.ctrl || combo.shift || combo.alt);
+            if combo.key == egui::Key::Escape {
+                *listening = None;
+            } else if plain && matches!(combo.key, egui::Key::Backspace | egui::Key::Delete) {
+                *listening = None;
+                *note = None;
+                action = Some(SettingsAction::SetShortcut(command, None));
+            } else if combo.is_reserved() {
+                *note = Some("Enter finishes a capture; pick another key.".into());
+                continue;
+            } else {
+                *listening = None;
+                *note = keys
+                    .command(combo)
+                    .filter(|other| *other != command)
+                    .map(|other| {
+                        format!(
+                            "{} moved from {} to {}; {} has no shortcut now.",
+                            combo.label(),
+                            other.name(),
+                            command.name(),
+                            other.name()
+                        )
+                    });
+                action = Some(SettingsAction::SetShortcut(command, Some(combo)));
+            }
+            break;
+        }
+    }
+
+    let buttons = shortcut_buttons(rect);
+    let half = Command::ALL.len().div_ceil(2);
+    let column = (rect.width() - 32.0) / 2.0;
+    for (i, (command, button)) in Command::ALL.iter().zip(&buttons).enumerate() {
+        let id = id.with(("key", i));
+        let left = rect.left() + (i / half) as f32 * (column + 32.0);
+        painter.text(
+            pos2(left, button.center().y),
+            Align2::LEFT_CENTER,
+            command.name(),
+            FontId::proportional(13.5),
+            TEXT,
+        );
+        let response = clickable(ui, id, *button);
+        let t = hover(ui, id, &response);
+        let waiting = *listening == Some(*command);
+        let combo = keys.combo(*command);
+        let (text, ink) = match (waiting, combo) {
+            (true, _) => ("Press keys…".to_owned(), TEXT),
+            (false, Some(combo)) => (combo.label(), TEXT),
+            (false, None) => ("None".to_owned(), TEXT_MUTED),
+        };
+        let border = if waiting {
+            ACCENT
+        } else {
+            lerp_color(SURFACE_HOVER, TEXT_MUTED, t)
+        };
+        painter.rect(
+            *button,
+            8.0,
+            lerp_color(SURFACE, SURFACE_HOVER, t),
+            Stroke::new(1.0, border),
+            egui::StrokeKind::Inside,
+        );
+        painter.text(
+            button.center(),
+            Align2::CENTER_CENTER,
+            text,
+            FontId::proportional(12.5),
+            ink,
+        );
+        if response.clicked() {
+            *listening = (!waiting).then_some(*command);
+            *note = None;
+        }
+    }
+    // A press anywhere else stops waiting.
+    let pressed_elsewhere = ui.input(|i| {
+        i.pointer.any_pressed()
+            && i.pointer
+                .press_origin()
+                .is_some_and(|p| !buttons.iter().any(|b| b.contains(p)))
+    });
+    if pressed_elsewhere {
+        *listening = None;
+    }
+    if let Some(note) = note {
+        painter.text(
+            pos2(rect.left(), rect.bottom() - 10.0),
+            Align2::LEFT_CENTER,
+            note.as_str(),
+            FontId::proportional(12.5),
+            WARNING,
+        );
+    }
+    if listening.is_some() {
+        ui.ctx().request_repaint();
+    }
+    action
+}
+
+/// The file name pattern: typed in place, sent while it makes a valid name;
+/// a name Windows would refuse is outlined in red, with the reason.
+fn file_name_ui(
+    ui: &mut egui::Ui,
+    painter: &Painter,
+    id: Id,
+    pattern: &str,
+    rect: Rect,
+) -> Option<SettingsAction> {
+    let edit_id = id.with("edit");
+    let focused = ui.memory(|m| m.has_focus(edit_id));
+    let mut text = if focused {
+        ui.data_mut(|d| d.get_temp::<String>(id))
+            .unwrap_or_else(|| pattern.to_owned())
+    } else {
+        pattern.to_owned()
+    };
+    let problem = file_name_problem(&text);
+    let border = if problem.is_some() {
+        CLOSE_HOVER
+    } else if focused {
+        ACCENT
+    } else {
+        SURFACE_HOVER
+    };
+    painter.rect(
+        rect,
+        8.0,
+        SURFACE,
+        Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
+    if let Some(problem) = problem {
+        painter.text(
+            pos2(rect.right(), rect.bottom() + 4.0),
+            Align2::RIGHT_TOP,
+            problem,
+            FontId::proportional(11.5),
+            CLOSE_HOVER,
+        );
+    }
+    let visuals = ui.visuals_mut();
+    visuals.text_cursor.stroke = Stroke::new(2.0, ACCENT);
+    visuals.selection.bg_fill = ACCENT.gamma_multiply(0.45);
+    let edit = egui::TextEdit::singleline(&mut text)
+        .id(edit_id)
+        .font(FontId::proportional(13.5))
+        .text_color(TEXT)
+        .hint_text("printai-{date}_{time}")
+        .frame(egui::Frame::NONE)
+        .desired_width(rect.width() - 20.0)
+        .align(Align2::LEFT_CENTER);
+    let response = ui.put(rect.shrink2(vec2(10.0, 0.0)), edit);
+    ui.data_mut(|d| d.insert_temp(id, text.clone()));
+    (response.changed() && file_name_problem(&text).is_none() && text.trim() != pattern)
+        .then(|| SettingsAction::SetFileName(text.trim().to_owned()))
+}
+
 fn clickable(ui: &egui::Ui, id: Id, rect: Rect) -> Response {
     ui.interact(rect, id, Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand)
@@ -1276,6 +1966,31 @@ fn control_ui(
             paint_button(painter, drawn, label, ACCENT, t);
             response.clicked().then(|| action.clone())
         }
+        Control::Confirm(label, action) => {
+            // The first click arms it for a few seconds; the second acts.
+            let armed_at = ui.data(|d| d.get_temp::<f64>(id));
+            let armed = armed_at.is_some_and(|at| now - at < CONFIRM_TIME);
+            let response = clickable(ui, id, rect);
+            let t = hover(ui, id, &response);
+            let (text, fill) = if armed {
+                ("Sure?", CLOSE_HOVER)
+            } else {
+                (*label, SURFACE)
+            };
+            paint_button(painter, drawn, text, fill, t);
+            if armed {
+                ui.ctx().request_repaint();
+            }
+            if response.clicked() {
+                if armed {
+                    ui.data_mut(|d| d.remove::<f64>(id));
+                    return Some(action.clone());
+                }
+                ui.data_mut(|d| d.insert_temp(id, now));
+            }
+            None
+        }
+        Control::Toolbar(..) | Control::Shortcuts(..) | Control::FileName(..) => None,
         Control::Link(label, url) => {
             let response = clickable(ui, id, rect);
             let t = hover(ui, id, &response);
@@ -1347,12 +2062,9 @@ fn control_ui(
             painter.circle_filled(pos2(label.left() - 10.0, drawn.center().y), 3.5, OK);
             None
         }
-        Control::StartMode(mode) => {
-            let selected = match mode {
-                None => 0,
-                Some(mode) => 1 + CaptureMode::ALL.iter().position(|m| m == mode).unwrap_or(0),
-            };
-            let cells = segments(rect, START_MODES.len());
+        Control::Choice(choice, selected) => {
+            let (labels, selected) = (choice.labels(), *selected);
+            let cells = segments(rect, labels.len());
             painter.rect_filled(drawn, 9.0, SURFACE);
             let at = tween(ui, id.with("pill"), selected as f32, now, CHOICE_TIME);
             let last = cells.len() - 1;
@@ -1367,7 +2079,7 @@ fn control_ui(
             .translate(shift);
             painter.rect_filled(pill, 6.0, ACCENT);
             let mut clicked = None;
-            for (i, (label, cell)) in START_MODES.iter().zip(&cells).enumerate() {
+            for (i, (label, cell)) in labels.iter().zip(&cells).enumerate() {
                 let id = id.with(i);
                 let response = clickable(ui, id, *cell);
                 let t = hover(ui, id, &response);
@@ -1380,9 +2092,8 @@ fn control_ui(
                     FontId::proportional(13.0),
                     color,
                 );
-                if response.clicked() {
-                    let mode = i.checked_sub(1).map(|m| CaptureMode::ALL[m]);
-                    clicked = Some(SettingsAction::SetStartMode(mode));
+                if response.clicked() && i != selected {
+                    clicked = Some(choice.action(i));
                 }
             }
             clicked
@@ -1703,6 +2414,15 @@ mod tests {
             version: "1.2.3".into(),
             custom: Custom::default(),
             palette: Palette::default(),
+            toolbar: Toolbar::default(),
+            start_tool: Tool::Move,
+            enter_action: EnterAction::Copy,
+            tray_delay: 0,
+            magnifier: true,
+            format: ImageFormat::Png,
+            file_name: crate::options::DEFAULT_FILE_NAME.to_owned(),
+            file_name_example: "printai-2026-12-17_08-30-00.png".to_owned(),
+            keymap: Keymap::default(),
         }
     }
 
@@ -1832,6 +2552,9 @@ mod tests {
             h.click(seg[2].center()),
             vec![SettingsAction::SetStartMode(Some(CaptureMode::Screen))]
         );
+        // "Last used" is already the choice: clicking it again does nothing.
+        assert_eq!(h.click(seg[0].center()), vec![]);
+        h.model.start_mode = Some(CaptureMode::Area);
         assert_eq!(
             h.click(seg[0].center()),
             vec![SettingsAction::SetStartMode(None)]
@@ -1915,6 +2638,231 @@ mod tests {
     fn palette_picker(tile: Rect) -> crate::picker::ColorLayout {
         let (_, area) = crate::picker::floating(tile, crate::picker::COLOR_HEIGHT, screen());
         crate::picker::color_layout(area)
+    }
+
+    fn drag_events(h: &mut Harness, from: Pos2, to: Pos2) -> Vec<SettingsAction> {
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let mut actions = h.frame(vec![Event::PointerMoved(from)]);
+        actions.extend(h.frame(vec![button(from, true)]));
+        let steps = 6;
+        for i in 1..=steps {
+            let p = from + (to - from) * (i as f32 / steps as f32);
+            actions.extend(h.frame(vec![Event::PointerMoved(p)]));
+        }
+        actions.extend(h.frame(vec![button(to, false)]));
+        actions
+    }
+
+    #[test]
+    fn every_section_fits_in_the_window() {
+        let mut model = model();
+        model.palette = Palette::from_rgb(&[[1, 2, 3]; MAX_COLORS]).unwrap();
+        model.snipping_conflict = true;
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(WINDOW_SIZE[0], WINDOW_SIZE[1]));
+        for section in Section::ALL {
+            let rows = rows(section, &model);
+            let bottom = layout(screen, &rows)
+                .last()
+                .map_or(0.0, |r| r.rect.bottom());
+            assert!(
+                bottom <= screen.bottom() - 16.0,
+                "{section:?} ends at {bottom}"
+            );
+        }
+        let (_, last) = sidebar(screen)[Section::ALL.len() - 1];
+        assert!(last.bottom() < screen.bottom());
+    }
+
+    #[test]
+    fn the_capture_section_offers_enter_delay_and_magnifier() {
+        let mut h = Harness::new();
+        h.open(Section::Capture);
+        let enter = segments(h.control(1), 3);
+        assert_eq!(
+            h.click(enter[2].center()),
+            vec![SettingsAction::SetEnterAction(EnterAction::CopyAndSave)]
+        );
+        assert_eq!(h.click(enter[0].center()), vec![], "already chosen");
+        let delay = segments(h.control(2), 4);
+        assert_eq!(
+            h.click(delay[3].center()),
+            vec![SettingsAction::SetTrayDelay(10)]
+        );
+        assert_eq!(
+            h.click(h.control(4).center()),
+            vec![SettingsAction::SetMagnifier(false)]
+        );
+    }
+
+    #[test]
+    fn toolbar_buttons_are_switched_and_the_start_tool_picked() {
+        let mut h = Harness::new();
+        h.open(Section::Toolbar);
+        let layout = toolbar_layout(h.control(0), BarButton::ARRANGEABLE.len());
+        let pen = layout.lines[5];
+        assert_eq!(
+            h.click(pos2(layout.switch_x, pen.center().y)),
+            vec![SettingsAction::SetToolbarShown(
+                BarButton::Tool(Tool::Pen),
+                false
+            )]
+        );
+        assert_eq!(
+            h.click(pos2(layout.start_x, layout.lines[4].center().y)),
+            vec![SettingsAction::SetStartTool(Tool::Arrow)]
+        );
+        // A hidden tool can't be the one to start with.
+        h.model
+            .toolbar
+            .set_shown(BarButton::Tool(Tool::Arrow), false);
+        assert_eq!(
+            h.click(pos2(layout.start_x, layout.lines[4].center().y)),
+            vec![]
+        );
+        assert_eq!(
+            h.click(layout.reset.center()),
+            vec![SettingsAction::ResetToolbar]
+        );
+    }
+
+    #[test]
+    fn toolbar_buttons_are_dragged_into_a_new_order() {
+        let mut h = Harness::new();
+        h.open(Section::Toolbar);
+        let layout = toolbar_layout(h.control(0), BarButton::ARRANGEABLE.len());
+        let from = layout.lines[10].left_center() + vec2(60.0, 0.0);
+        let to = layout.lines[1].left_center() + vec2(60.0, 0.0);
+        assert_eq!(
+            drag_events(&mut h, from, to),
+            vec![SettingsAction::MoveToolbarItem(10, 1)]
+        );
+        assert!(h.state.toolbar_drag.is_none());
+    }
+
+    #[test]
+    fn saving_offers_the_format_and_a_checked_file_name() {
+        let mut h = Harness::new();
+        h.open(Section::Saving);
+        let format = segments(h.control(2), 2);
+        assert_eq!(
+            h.click(format[1].center()),
+            vec![SettingsAction::SetFormat(ImageFormat::Jpeg)]
+        );
+        let field = h.control(3).center();
+        h.click(field);
+        h.frame(vec![Event::Key {
+            key: egui::Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        }]);
+        assert_eq!(
+            h.frame(vec![Event::Text("shot {time}".into())]),
+            vec![SettingsAction::SetFileName("shot {time}".into())]
+        );
+        assert_eq!(h.frame(vec![Event::Text("?".into())]), vec![]);
+        h.frame(vec![]);
+        assert!(h.texts.iter().any(|t| t.contains("can't contain")));
+    }
+
+    fn press_key(h: &mut Harness, key: egui::Key, modifiers: Modifiers) -> Vec<SettingsAction> {
+        h.frame(vec![Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }])
+    }
+
+    #[test]
+    fn a_shortcut_is_changed_by_pressing_the_new_keys() {
+        let mut h = Harness::new();
+        h.open(Section::Shortcuts);
+        let buttons = shortcut_buttons(h.control(0));
+        let rect = Command::ALL
+            .iter()
+            .position(|c| *c == Command::Tool(Tool::Rect))
+            .unwrap();
+        assert_eq!(h.click(buttons[rect].center()), vec![]);
+        assert_eq!(h.state.listening, Some(Command::Tool(Tool::Rect)));
+        // Enter is refused, with a note.
+        assert_eq!(press_key(&mut h, egui::Key::Enter, Modifiers::NONE), vec![]);
+        assert!(h.state.shortcut_note.is_some());
+        // Ctrl+Z was Undo's: it moves, and the note says so.
+        assert_eq!(
+            press_key(&mut h, egui::Key::Z, Modifiers::COMMAND),
+            vec![SettingsAction::SetShortcut(
+                Command::Tool(Tool::Rect),
+                Some(KeyCombo::ctrl(egui::Key::Z))
+            )]
+        );
+        assert!(
+            h.state
+                .shortcut_note
+                .as_deref()
+                .unwrap()
+                .contains("from Undo")
+        );
+        assert_eq!(h.state.listening, None);
+    }
+
+    #[test]
+    fn backspace_clears_a_shortcut_and_escape_keeps_it() {
+        let mut h = Harness::new();
+        h.open(Section::Shortcuts);
+        let buttons = shortcut_buttons(h.control(0));
+        let undo = Command::ALL
+            .iter()
+            .position(|c| *c == Command::Undo)
+            .unwrap();
+        h.click(buttons[undo].center());
+        assert_eq!(
+            press_key(&mut h, egui::Key::Escape, Modifiers::NONE),
+            vec![]
+        );
+        assert_eq!(h.state.listening, None);
+        h.click(buttons[undo].center());
+        assert_eq!(
+            press_key(&mut h, egui::Key::Backspace, Modifiers::NONE),
+            vec![SettingsAction::SetShortcut(Command::Undo, None)]
+        );
+        // Ctrl+C reaches egui as a copy event.
+        h.click(buttons[undo].center());
+        assert_eq!(
+            h.frame(vec![Event::Copy]),
+            vec![SettingsAction::SetShortcut(
+                Command::Undo,
+                Some(KeyCombo::ctrl(egui::Key::C))
+            )]
+        );
+    }
+
+    #[test]
+    fn reset_settings_asks_for_a_second_click() {
+        let mut h = Harness::new();
+        h.open(Section::About);
+        let rows = rows(Section::About, &h.model);
+        let reset = rows
+            .iter()
+            .position(|r| r.title == "Reset settings")
+            .unwrap();
+        let logs = rows.iter().position(|r| r.title == "Log file").unwrap();
+        assert_eq!(
+            h.click(h.control(logs).center()),
+            vec![SettingsAction::OpenLogFolder]
+        );
+        let button = h.control(reset).center();
+        assert_eq!(h.click(button), vec![]);
+        h.frame(vec![]);
+        assert!(h.texts.iter().any(|t| t == "Sure?"));
+        assert_eq!(h.click(button), vec![SettingsAction::ResetSettings]);
     }
 
     #[test]

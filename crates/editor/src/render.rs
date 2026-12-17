@@ -1,7 +1,9 @@
 //! Burning annotations into the exported image, on the CPU with tiny-skia,
 //! so the copy matches what the overlay showed.
 
-use crate::annotation::{Annotation, Shape, label_size, smooth_points};
+use crate::annotation::{
+    Annotation, Shape, label_size, smooth_points, step_ink, step_number_size, step_radius,
+};
 use crate::fonts::TEXT_FONT;
 use ab_glyph::{Font, FontRef, ScaleFont, point};
 use egui::Pos2;
@@ -31,6 +33,16 @@ pub fn render_annotations<'a>(
             if let Some(font) = &font {
                 let at = (pos.x - offset.0, pos.y - offset.1);
                 draw_text(img, font, at, text, *size, annotation.style.color);
+            }
+        } else if let Shape::Step { center, number } = &annotation.shape {
+            if let Some(mut pixmap) = PixmapMut::from_bytes(img.as_mut(), w, h) {
+                draw_badge(&mut pixmap, annotation, *center, offset);
+            }
+            if let Some(font) = &font {
+                draw_step_number(img, font, annotation, *center, *number, offset);
+                if let Some(label) = annotation.label_box() {
+                    draw_label(img, font, annotation, label, offset);
+                }
             }
         } else if let Some(mut pixmap) = PixmapMut::from_bytes(img.as_mut(), w, h) {
             draw(&mut pixmap, annotation, offset);
@@ -105,11 +117,51 @@ fn draw(pixmap: &mut PixmapMut, annotation: &Annotation, (ox, oy): (f32, f32)) {
                 }
             }
         }
-        Shape::Text { .. } => {}
+        Shape::Text { .. } | Shape::Step { .. } => {}
     }
     if let Some(path) = path.finish() {
         pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
     }
+}
+
+/// A step's badge: a filled circle with a soft shadow under it, as on screen.
+fn draw_badge(pixmap: &mut PixmapMut, annotation: &Annotation, center: Pos2, (ox, oy): (f32, f32)) {
+    let r = step_radius(annotation.style.width);
+    let (x, y) = (center.x - ox, center.y - oy);
+    let c = annotation.style.color;
+    let mut paint = Paint {
+        anti_alias: true,
+        ..Paint::default()
+    };
+    for (dy, [cr, cg, cb, ca]) in [(1.0, [0, 0, 0, 60]), (0.0, [c.r(), c.g(), c.b(), c.a()])] {
+        paint.set_color_rgba8(cr, cg, cb, ca);
+        if let Some(circle) = PathBuilder::from_circle(x, y + dy, r) {
+            pixmap.fill_path(
+                &circle,
+                &paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+        }
+    }
+}
+
+/// A step's number, centered on its badge.
+fn draw_step_number(
+    img: &mut RgbaImage,
+    font: &FontRef,
+    annotation: &Annotation,
+    center: Pos2,
+    number: u32,
+    (ox, oy): (f32, f32),
+) {
+    let size = step_number_size(annotation.style.width);
+    let text = number.to_string();
+    let bounds = text_bounds(Pos2::ZERO, &text, size);
+    let top_left = center - egui::vec2(ox, oy) - bounds.size() / 2.0;
+    let ink = step_ink(annotation.style.color);
+    draw_text(img, font, (top_left.x, top_left.y), &text, size, ink);
 }
 
 /// Fills a polygon given in pixel coordinates.
@@ -250,6 +302,25 @@ mod tests {
                 width: 4.0,
             },
         )
+    }
+
+    #[test]
+    fn a_step_is_a_filled_badge_with_its_explanation_beside_it() {
+        let mut img = white(200, 80);
+        let mut step = red(Shape::Step {
+            center: pos2(30., 40.),
+            number: 1,
+        });
+        step.label = "Here".into();
+        render_annotations(&mut img, (0, 0), [&step]);
+        // The badge is filled around its center, minus the white "1".
+        assert!(red_pixels_in(&img, 12..48, 22..58) > 500);
+        assert_ne!(img.get_pixel(30, 40).0, WHITE);
+        // The explanation is drawn to the right of the badge.
+        let label = step.label_box().unwrap();
+        assert!(label.left() > 30. + crate::annotation::step_radius(4.0));
+        let (x0, x1) = (label.left() as u32, label.right() as u32);
+        assert!(red_pixels_in(&img, x0..x1, 25..55) > 0);
     }
 
     #[test]

@@ -5,8 +5,11 @@
 
 use crate::anim::Tween;
 use crate::annotation::{
-    Annotations, Custom, Palette, Shape, Style, Tool, bend_through, label_size, snap_45,
+    Annotation, Annotations, Custom, Palette, Shape, Style, Tool, bend_through, label_size, snap_45,
 };
+use crate::edit_bar::Toolbar;
+use crate::keys::Keymap;
+use crate::options::EnterAction;
 pub use crate::overlay_ui::CaptureMode;
 use egui::{Pos2, Rect, Vec2, pos2};
 
@@ -25,6 +28,28 @@ pub enum Handle {
     /// Dragging it bends the line through the pointer.
     Middle,
     End,
+}
+
+/// How the drawing under the pointer can be edited, for the hint shown
+/// over it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditHint {
+    /// Its text opens with one click (the text tool on text, the step tool
+    /// on a step).
+    Click,
+    DoubleClick,
+    /// A shape without text yet: a double click writes in it.
+    AddText,
+}
+
+impl EditHint {
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::Click => "Click to edit",
+            Self::DoubleClick => "Double-click to edit",
+            Self::AddText => "Double-click to add text",
+        }
+    }
 }
 
 /// A rectangle on the desktop in whole physical pixels; may be negative.
@@ -80,6 +105,14 @@ pub struct Desktop {
     style: Style,
     /// The colors offered, as the user arranged them.
     palette: Palette,
+    /// The editing bar's buttons, as the user arranged them.
+    toolbar: Toolbar,
+    /// What Enter does, for the hints.
+    enter_action: EnterAction,
+    /// The shortcuts.
+    keymap: Keymap,
+    /// Show the magnifier while selecting.
+    magnifier: bool,
     /// The user's own color and width, and the recent colors.
     custom: Custom,
     annotations: Annotations,
@@ -95,7 +128,7 @@ pub struct Desktop {
     /// started, and where the handle was then.
     dragging_handle: Option<(usize, Handle, Pos2, Pos2)>,
     /// An arrow whose label is being typed, and its label before.
-    editing_label: Option<(usize, String)>,
+    editing_label: Option<(usize, Annotation)>,
     /// Show the hint under the mode bar (a setting).
     show_hints: bool,
     /// The monitor showing the mode bar and hint: where PrintScreen was
@@ -130,6 +163,10 @@ impl Desktop {
             tool: Tool::default(),
             style: Style::default(),
             palette: Palette::default(),
+            toolbar: Toolbar::default(),
+            enter_action: EnterAction::default(),
+            keymap: Keymap::default(),
+            magnifier: false,
             custom: Custom::default(),
             annotations: Annotations::default(),
             constrain: false,
@@ -313,8 +350,12 @@ impl Desktop {
             let shape = self.annotations.get(*index)?;
             let size = label_size(shape.style.width);
             let text = crate::render::text_bounds(Pos2::ZERO, &shape.label, size);
-            let width = text.width().max(size * 0.6);
-            let top_left = shape.label_anchor()? - egui::vec2(width, text.height()) / 2.0;
+            let anchor = shape.label_anchor()?;
+            let top_left = match shape.shape {
+                // A step's explanation starts at its anchor.
+                Shape::Step { .. } => anchor - egui::vec2(-size * 0.25, text.height() / 2.0),
+                _ => anchor - egui::vec2(text.width().max(size * 0.6), text.height()) / 2.0,
+            };
             return Some((top_left, size, shape.style.color));
         }
         self.annotations.iter().last().and_then(|a| match &a.shape {
@@ -328,10 +369,7 @@ impl Desktop {
     /// Keeps the text being typed (free text is dropped if empty).
     pub fn commit_text(&mut self) {
         if let Some((index, before)) = self.editing_label.take() {
-            let unchanged = self
-                .annotations
-                .get(index)
-                .is_some_and(|a| a.label == before);
+            let unchanged = self.annotations.get(index) == Some(&before);
             self.annotations.end_move(!unchanged);
             self.changed();
         } else if self.annotations.is_editing_text() {
@@ -350,13 +388,68 @@ impl Desktop {
         self.changed();
     }
 
+    /// Draws in `color` from now on, and recolors what is being typed (a
+    /// label, a step's explanation or text).
     pub fn set_color(&mut self, color: egui::Color32) {
         self.style.color = color;
+        self.restyle_typing();
         self.changed();
     }
 
+    /// Draws `width` thick from now on, and resizes what is being typed.
     pub fn set_width(&mut self, width: f32) {
         self.style.width = width;
+        self.restyle_typing();
+        self.changed();
+    }
+
+    fn restyle_typing(&mut self) {
+        match &self.editing_label {
+            Some((index, _)) => self.annotations.restyle(*index, self.style),
+            None => self.annotations.restyle_drawing(self.style),
+        }
+    }
+
+    pub fn enter_action(&self) -> EnterAction {
+        self.enter_action
+    }
+
+    pub fn set_enter_action(&mut self, action: EnterAction) {
+        self.enter_action = action;
+        self.changed();
+    }
+
+    pub fn keymap(&self) -> &Keymap {
+        &self.keymap
+    }
+
+    pub fn set_keymap(&mut self, keymap: Keymap) {
+        self.keymap = keymap;
+        self.changed();
+    }
+
+    pub fn magnifier(&self) -> bool {
+        self.magnifier
+    }
+
+    pub fn set_magnifier(&mut self, on: bool) {
+        self.magnifier = on;
+        self.changed();
+    }
+
+    pub fn toolbar(&self) -> &Toolbar {
+        &self.toolbar
+    }
+
+    /// Arranges the bar; a tool it no longer shows is put down.
+    pub fn set_toolbar(&mut self, toolbar: Toolbar) {
+        self.toolbar = toolbar;
+        if !self
+            .toolbar
+            .shows(crate::edit_bar::BarButton::Tool(self.tool))
+        {
+            self.tool = Tool::Move;
+        }
         self.changed();
     }
 
@@ -503,10 +596,82 @@ impl Desktop {
         self.changed();
     }
 
-    /// A double click at `p`: with the move tool, on text, edits it; on an
-    /// arrow, types its label.
+    /// The drawing under the pointer that can be edited: its index, the part
+    /// to outline (its text, when it has some) and how to edit it. Nothing
+    /// while a drag or a drawing is in progress.
+    pub fn editable_under_pointer(&self) -> Option<(usize, Rect, EditHint)> {
+        if self.selected.is_none() || self.is_dragging() || self.annotations.is_drawing() {
+            return None;
+        }
+        if self.moving_shape.is_some() || self.dragging_handle.is_some() {
+            return None;
+        }
+        let p = self.pointer?.1;
+        let index = self.annotations.hit(p)?;
+        if self.editing_label() == Some(index) {
+            return None;
+        }
+        let a = self.annotations.get(index)?;
+        let on_label = a.label_box().filter(|r| r.contains(p));
+        match &a.shape {
+            Shape::Text { .. } => {
+                let hint = if self.tool == Tool::Text {
+                    EditHint::Click
+                } else {
+                    EditHint::DoubleClick
+                };
+                Some((index, self.annotations.bounds(index)?, hint))
+            }
+            Shape::Step { .. } => {
+                let hint = if self.tool == Tool::Step {
+                    EditHint::Click
+                } else {
+                    EditHint::DoubleClick
+                };
+                Some((index, self.annotations.bounds(index)?, hint))
+            }
+            Shape::Pen(_) => None,
+            _ => match on_label {
+                Some(label) => Some((index, label, EditHint::DoubleClick)),
+                // A bare shape's stroke: only the move tool offers to write
+                // in it (with drawing tools, a press there draws).
+                None if self.tool == Tool::Move => {
+                    let hint = if a.label.is_empty() {
+                        EditHint::AddText
+                    } else {
+                        EditHint::DoubleClick
+                    };
+                    Some((index, self.annotations.bounds(index)?, hint))
+                }
+                None => None,
+            },
+        }
+    }
+
+    /// The drawing the move tool picked (Delete takes it away).
+    pub fn picked(&self) -> Option<usize> {
+        self.picked
+    }
+
+    /// Takes the picked drawing away; false if none is picked.
+    pub fn delete_picked(&mut self) -> bool {
+        if self.is_editing_text() {
+            return false;
+        }
+        let Some(index) = self.picked else {
+            return false;
+        };
+        self.forget_picked();
+        self.annotations.remove(index);
+        self.changed();
+        true
+    }
+
+    /// A double click at `p`, with any tool: on text, edits it; on another
+    /// drawing, types its label (a step's explanation, an arrow's label,
+    /// the text in a box).
     pub fn double_click(&mut self, p: Pos2) {
-        if self.tool != Tool::Move {
+        if self.annotations.is_editing_text() || self.editing_label.is_some() {
             return;
         }
         let Some(index) = self.annotations.hit(p) else {
@@ -515,9 +680,11 @@ impl Desktop {
         self.moving_shape = None;
         if self.annotations.reopen_text(index) {
             self.picked = None;
-        } else if let Some(label) = self.annotations.label_mut(index).map(|l| l.clone()) {
+        } else if self.annotations.label_mut(index).is_some()
+            && let Some(before) = self.annotations.get(index).cloned()
+        {
             self.annotations.begin_edit();
-            self.editing_label = Some((index, label));
+            self.editing_label = Some((index, before));
             self.picked = Some(index);
         }
         self.changed();
@@ -532,6 +699,37 @@ impl Desktop {
             if self.tool == Tool::Text {
                 return;
             }
+        }
+        if self.editing_label.is_some() {
+            self.commit_text();
+        }
+        // With the step tool, a click on a step edits its explanation...
+        if self.tool == Tool::Step
+            && let Some(index) = self.annotations.hit(p)
+            && matches!(
+                self.annotations.get(index).map(|a| &a.shape),
+                Some(Shape::Step { .. })
+            )
+            && let Some(before) = self.annotations.get(index).cloned()
+        {
+            self.annotations.begin_edit();
+            self.editing_label = Some((index, before));
+            self.picked = None;
+            self.changed();
+            return;
+        }
+        // ...and anywhere else places the next number and starts its
+        // explanation.
+        if self.tool == Tool::Step && self.selected.is_some() {
+            let p = self.clamp_to_selection(p);
+            let index = self.annotations.add_step(p, self.style);
+            self.annotations.begin_edit();
+            if let Some(before) = self.annotations.get(index).cloned() {
+                self.editing_label = Some((index, before));
+            }
+            self.picked = None;
+            self.changed();
+            return;
         }
         if self.tool == Tool::Text
             && self.selected.is_some()
@@ -1182,6 +1380,82 @@ mod tests {
         assert_eq!(text, "Oi");
     }
 
+    #[test]
+    fn each_click_with_the_step_tool_places_the_next_number() {
+        let mut d = desk(CaptureMode::Area);
+        drag(&mut d, (10.0, 10.0), (500.0, 500.0));
+        d.set_tool(Tool::Step);
+        for (i, at) in [(50.0, 50.0), (100.0, 80.0), (900.0, 900.0)]
+            .into_iter()
+            .enumerate()
+        {
+            d.press(pos2(at.0, at.1));
+            d.release(pos2(at.0, at.1));
+            assert_eq!(d.editing_label(), Some(i));
+            if i == 0 {
+                d.editing_text_mut().unwrap().push_str("First");
+            }
+        }
+        d.commit_text();
+        let steps: Vec<_> = d
+            .annotations()
+            .iter()
+            .map(|a| match a.shape {
+                Shape::Step { center, number } => (center, number, a.label.clone()),
+                _ => panic!("not a step"),
+            })
+            .collect();
+        assert_eq!(steps[0], (pos2(50.0, 50.0), 1, "First".to_owned()));
+        assert_eq!(steps[1].1, 2);
+        // Kept inside the selection.
+        assert_eq!((steps[2].0, steps[2].1), (pos2(500.0, 500.0), 3));
+        // Undo takes the last one away; the next is numbered after the rest.
+        d.undo();
+        assert_eq!(d.annotations().iter().count(), 2);
+        d.press(pos2(300.0, 300.0));
+        assert!(matches!(
+            d.annotations().iter().last().unwrap().shape,
+            Shape::Step { number: 3, .. }
+        ));
+    }
+
+    #[test]
+    fn changing_the_style_while_typing_restyles_what_is_typed() {
+        let mut d = desk(CaptureMode::Area);
+        drag(&mut d, (10.0, 10.0), (500.0, 500.0));
+        d.set_tool(Tool::Step);
+        d.press(pos2(50.0, 50.0));
+        d.set_width(10.0);
+        d.set_color(egui::Color32::WHITE);
+        d.commit_text();
+        let style = d.annotations().iter().last().unwrap().style;
+        assert_eq!((style.width, style.color), (10.0, egui::Color32::WHITE));
+        // Undo first brings back the style the step was placed with.
+        d.undo();
+        let style = d.annotations().iter().last().unwrap().style;
+        assert_eq!(style.width, Style::default().width);
+
+        d.set_tool(Tool::Text);
+        d.press(pos2(100.0, 100.0));
+        d.release(pos2(100.0, 100.0));
+        d.editing_text_mut().unwrap().push_str("Hi");
+        d.set_width(3.0);
+        assert_eq!(
+            d.editing_text().unwrap().1,
+            crate::annotation::text_size(3.0)
+        );
+    }
+
+    #[test]
+    fn hiding_the_tool_in_use_puts_it_down() {
+        let mut d = desk(CaptureMode::Area);
+        d.set_tool(Tool::Pen);
+        let mut toolbar = Toolbar::default();
+        toolbar.set_shown(crate::edit_bar::BarButton::Tool(Tool::Pen), false);
+        d.set_toolbar(toolbar);
+        assert_eq!(d.tool(), Tool::Move);
+    }
+
     fn place_text(d: &mut Desktop, at: (f32, f32), text: &str) {
         d.set_tool(Tool::Text);
         d.press(pos2(at.0, at.1));
@@ -1220,6 +1494,74 @@ mod tests {
         d.set_tool(Tool::Move);
         d.double_click(pos2(210., 160.));
         assert!(d.is_editing_text());
+    }
+
+    #[test]
+    fn double_clicking_text_edits_it_with_any_tool() {
+        for tool in [Tool::Rect, Tool::Pen, Tool::Arrow, Tool::Step] {
+            let mut d = desk(CaptureMode::Area);
+            selected_area(&mut d);
+            place_text(&mut d, (200., 150.), "Oi");
+            d.set_tool(tool);
+            // The first click of the double click comes first.
+            d.press(pos2(210., 160.));
+            d.release(pos2(210., 160.));
+            d.commit_text();
+            d.double_click(pos2(210., 160.));
+            assert!(d.is_editing_text(), "{tool:?}");
+            assert_eq!(texts(&d), ["Oi"], "{tool:?}: nothing new was drawn");
+        }
+    }
+
+    #[test]
+    fn clicking_a_step_with_the_step_tool_edits_its_explanation() {
+        let mut d = desk(CaptureMode::Area);
+        selected_area(&mut d);
+        d.set_tool(Tool::Step);
+        d.press(pos2(200., 150.));
+        d.editing_text_mut().unwrap().push_str("First");
+        d.commit_text();
+        d.press(pos2(202., 152.));
+        assert_eq!(d.editing_label(), Some(0));
+        assert_eq!(d.annotations().iter().count(), 1, "no second step");
+    }
+
+    #[test]
+    fn editable_drawings_say_how_to_edit_them() {
+        let mut d = desk(CaptureMode::Area);
+        selected_area(&mut d);
+        place_text(&mut d, (200., 150.), "Oi");
+        d.set_tool(Tool::Rect);
+        drag(&mut d, (300., 300.), (400., 380.));
+        let over = |d: &mut Desktop, x: f32, y: f32| {
+            d.pointer_moved(0, Some(pos2(x, y)));
+            d.editable_under_pointer().map(|(i, _, hint)| (i, hint))
+        };
+        // Text: double click with most tools, one click with the text tool.
+        assert_eq!(over(&mut d, 210., 160.), Some((0, EditHint::DoubleClick)));
+        d.set_tool(Tool::Text);
+        assert_eq!(over(&mut d, 210., 160.), Some((0, EditHint::Click)));
+        // A bare box: only the move tool offers to write in it.
+        assert_eq!(over(&mut d, 300., 340.), None);
+        d.set_tool(Tool::Move);
+        assert_eq!(over(&mut d, 300., 340.), Some((1, EditHint::AddText)));
+        // Empty space and pen strokes: nothing.
+        assert_eq!(over(&mut d, 600., 600.), None);
+    }
+
+    #[test]
+    fn delete_takes_the_picked_drawing_away() {
+        let mut d = desk(CaptureMode::Area);
+        arrow_then_move_tool(&mut d);
+        assert!(!d.delete_picked(), "nothing picked yet");
+        d.press(pos2(200., 150.));
+        d.release(pos2(200., 150.));
+        assert_eq!(d.picked(), Some(0));
+        assert!(d.delete_picked());
+        assert_eq!(d.annotations().iter().count(), 0);
+        assert_eq!(d.picked(), None);
+        d.undo();
+        assert_eq!(d.annotations().iter().count(), 1);
     }
 
     #[test]
