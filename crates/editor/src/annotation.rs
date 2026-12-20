@@ -545,9 +545,11 @@ impl Annotation {
             Shape::Rect(a, b) | Shape::Ellipse(a, b) => Some(a.lerp(b, 0.5)),
             Shape::Line(..) | Shape::Arrow(..) => self.mid(),
             Shape::Pen(_) | Shape::Text { .. } => None,
-            // Left-aligned beside the badge (see `label_box`).
+            // Left-aligned just past the badge (see `label_box`, which adds
+            // the text's own margin).
             Shape::Step { center, .. } => {
-                Some(center + Vec2::new(step_radius(self.style.width) * 1.4, 0.0))
+                let gap = label_size(self.style.width) * 0.15;
+                Some(center + Vec2::new(step_radius(self.style.width) + gap, 0.0))
             }
         }
     }

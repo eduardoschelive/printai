@@ -1880,16 +1880,21 @@ fn paint_annotation(
         }
     }
     if show_label_text && let Some(label_box) = annotation.label_box() {
-        let size = label_size(annotation.style.width) / map.px_per_point.y;
-        let font = FontId::new(size, egui::FontFamily::Name(TEXT_FAMILY.into()));
-        let center = map.to_local(label_box.center());
-        painter.text(
-            center,
-            Align2::CENTER_CENTER,
-            &annotation.label,
-            font,
-            color,
+        let px = label_size(annotation.style.width);
+        let font = FontId::new(
+            px / map.px_per_point.y,
+            egui::FontFamily::Name(TEXT_FAMILY.into()),
         );
+        // A step's explanation starts right after its badge, where it is
+        // typed (and exported); other labels sit centered in their shape.
+        let (at, align) = match annotation.shape {
+            Drawn::Step { .. } => (
+                pos2(label_box.left() + px * 0.25, label_box.center().y),
+                Align2::LEFT_CENTER,
+            ),
+            _ => (label_box.center(), Align2::CENTER_CENTER),
+        };
+        painter.text(map.to_local(at), align, &annotation.label, font, color);
     }
 }
 
