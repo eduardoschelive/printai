@@ -5,7 +5,8 @@
 
 use crate::anim::Tween;
 use crate::annotation::{
-    Annotation, Annotations, Custom, Palette, Shape, Style, Tool, bend_through, label_size, snap_45,
+    Annotation, Annotations, Custom, Palette, Shape, Style, Tool, WIDTHS, bend_through, label_size,
+    snap_45,
 };
 use crate::edit_bar::Toolbar;
 use crate::keys::Keymap;
@@ -413,6 +414,25 @@ impl Desktop {
         self.style.width = width;
         self.restyle_typing();
         self.changed();
+    }
+
+    /// Moves to the next thicker (`up`) or thinner width on offer: the
+    /// preset ones and the custom one. False when there is none that way.
+    pub fn step_width(&mut self, up: bool) -> bool {
+        let now = self.style.width;
+        let offered = WIDTHS.into_iter().chain(self.custom.width);
+        let next = if up {
+            offered.filter(|w| *w > now).min_by(f32::total_cmp)
+        } else {
+            offered.filter(|w| *w < now).max_by(f32::total_cmp)
+        };
+        match next {
+            Some(width) => {
+                self.set_width(width);
+                true
+            }
+            None => false,
+        }
     }
 
     fn restyle_typing(&mut self) {
@@ -1587,6 +1607,23 @@ mod tests {
         d.press(pos2(10., 10.));
         d.release(pos2(10., 10.));
         assert!(!d.nudge(egui::vec2(1.0, 0.0)));
+    }
+
+    #[test]
+    fn the_width_steps_through_the_ones_on_offer() {
+        let mut d = desk(CaptureMode::Area);
+        d.set_width(WIDTHS[1]);
+        assert!(d.step_width(true));
+        assert_eq!(d.style().width, WIDTHS[2]);
+        assert!(!d.step_width(true), "already the thickest");
+        let mut custom = d.custom();
+        custom.set_width(20.0);
+        d.set_custom(custom);
+        assert!(d.step_width(true));
+        assert_eq!(d.style().width, 20.0);
+        d.set_width(4.0);
+        assert!(d.step_width(false), "from between two, the next one down");
+        assert_eq!(d.style().width, WIDTHS[0]);
     }
 
     #[test]

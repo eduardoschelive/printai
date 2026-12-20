@@ -637,6 +637,8 @@ struct Input {
     /// Arrow keys: move the picked drawing or the selection by this many
     /// pixels.
     nudge: Option<Vec2>,
+    /// The mouse wheel turned: up (`Some(true)`) or down.
+    wheel: Option<bool>,
     action: Option<Action>,
     right_click: bool,
     double_click: bool,
@@ -693,6 +695,17 @@ fn read_input(ctx: &egui::Context, keys: &Keymap) -> Input {
                 .filter(|(key, _)| !i.modifiers.command && i.key_pressed(*key))
                 .fold(Vec2::ZERO, |sum, (_, d)| sum + d);
                 (d != Vec2::ZERO).then_some(d)
+            },
+            wheel: {
+                let dy: f32 = i
+                    .events
+                    .iter()
+                    .filter_map(|e| match e {
+                        egui::Event::MouseWheel { delta, .. } => Some(delta.y),
+                        _ => None,
+                    })
+                    .sum();
+                (dy != 0.0).then_some(dy > 0.0)
             },
             action,
             right_click: i.pointer.button_pressed(PointerButton::Secondary),
@@ -797,6 +810,13 @@ fn handle_input(
     }
     if let Some(d) = input.nudge {
         desk.nudge(d);
+    }
+    // The wheel thickens or thins the stroke while a drawing tool is out.
+    if let Some(up) = input.wheel
+        && desk.has_selection()
+        && desk.tool() != Tool::Move
+    {
+        desk.step_width(up);
     }
     if let Some(action) = input.action
         && can_finish(desk)
@@ -3136,6 +3156,30 @@ mod tests {
                 ..SELECTED
             })
         );
+    }
+
+    fn wheel(up: bool) -> Event {
+        Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: vec2(0.0, if up { 1.0 } else { -1.0 }),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn the_wheel_changes_the_width_while_drawing() {
+        let mut h = Harness::new();
+        select(&mut h);
+        h.frame(vec![moved(30., 75.), wheel(true)]);
+        assert_eq!(h.desk.style().width, WIDTHS[1], "not with the move tool");
+        h.frame(vec![key(Key::R)]);
+        h.frame(vec![moved(30., 75.), wheel(true)]);
+        assert_eq!(h.desk.style().width, WIDTHS[2]);
+        h.frame(vec![wheel(false)]);
+        h.frame(vec![wheel(false)]);
+        assert_eq!(h.desk.style().width, WIDTHS[0]);
     }
 
     #[test]
