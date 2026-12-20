@@ -864,6 +864,14 @@ pub fn settings_ui(
     let painter = ui.painter().clone();
     let mut actions = Vec::new();
 
+    // Esc closes the window, unless it is closing something else first: the
+    // color picker, a shortcut waiting for keys, a text field being typed in.
+    let busy =
+        state.editor.is_some() || state.listening.is_some() || ui.memory(|m| m.focused().is_some());
+    if !busy && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        actions.push(SettingsAction::Close);
+    }
+
     painter.rect_filled(screen, 0.0, BACKGROUND);
     title_bar_ui(ui, &painter, screen, &mut actions);
     sidebar_ui(ui, &painter, screen, state, now);
@@ -3014,6 +3022,23 @@ mod tests {
                 Some(KeyCombo::plain(egui::Key::F9))
             )]
         );
+    }
+
+    #[test]
+    fn escape_closes_the_window_unless_it_is_closing_something_else() {
+        let mut h = Harness::new();
+        h.open(Section::Drawing);
+        let esc = |h: &mut Harness| press_key(h, egui::Key::Escape, Modifiers::NONE);
+        // The color picker goes first...
+        let (_, button) = color_cells(h.control(0), PALETTE.len());
+        h.click(button.center());
+        assert_eq!(esc(&mut h), vec![]);
+        // ...and a shortcut waiting for keys too.
+        let (_, pill) = key_cells(h.control(2), 1)[0];
+        h.click(pill.center());
+        assert_eq!(esc(&mut h), vec![]);
+        // Then the window.
+        assert_eq!(esc(&mut h), vec![SettingsAction::Close]);
     }
 
     #[test]
