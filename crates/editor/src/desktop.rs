@@ -678,6 +678,36 @@ impl Desktop {
         }
     }
 
+    /// Moves the picked drawing by `d`, or else the selection (with its
+    /// drawings) in Area mode, kept on the desktop; one undo step for a
+    /// drawing. A recorded selection stays put. False if nothing moved.
+    pub fn nudge(&mut self, d: Vec2) -> bool {
+        if self.is_editing_text() || self.is_dragging() || self.annotations.is_drawing() {
+            return false;
+        }
+        if let Some(index) = self.picked {
+            self.annotations.begin_move(index);
+            self.annotations.move_by(index, d);
+            self.annotations.end_move(true);
+            self.changed();
+            return true;
+        }
+        let Some(sel) = self.selected else {
+            return false;
+        };
+        if self.mode != CaptureMode::Area || self.recording.is_some() {
+            return false;
+        }
+        let moved = self.clamp_rect(sel.translate(d));
+        if moved == sel {
+            return false;
+        }
+        self.annotations.translate(moved.min - sel.min);
+        self.selected = Some(moved);
+        self.changed();
+        true
+    }
+
     /// The drawing the move tool picked (Delete takes it away).
     pub fn picked(&self) -> Option<usize> {
         self.picked
@@ -1501,6 +1531,62 @@ mod tests {
         drag(&mut d, (120., 120.), (160., 160.));
         drag(&mut d, (600., 600.), (700., 700.));
         assert_eq!(d.selection(), selection);
+    }
+
+    #[test]
+    fn nudging_moves_the_selection_with_its_drawings() {
+        let mut d = desk(CaptureMode::Area);
+        arrow_then_move_tool(&mut d);
+        let before = d.selection().unwrap();
+        assert!(d.nudge(egui::vec2(10.0, -1.0)));
+        assert_eq!(
+            d.selection().unwrap(),
+            before.translate(egui::vec2(10.0, -1.0))
+        );
+        assert_eq!(
+            d.annotations().iter().next().unwrap().ends(),
+            Some((pos2(160., 149.), pos2(310., 149.)))
+        );
+        // Never past the desktop's edge (the left monitor's).
+        d.nudge(egui::vec2(-10_000.0, 0.0));
+        let left = monitors().iter().map(|m| m.left()).fold(f32::MAX, f32::min);
+        assert_eq!(d.selection().unwrap().left(), left);
+    }
+
+    #[test]
+    fn nudging_moves_the_picked_drawing_alone_and_undoes() {
+        let mut d = desk(CaptureMode::Area);
+        arrow_then_move_tool(&mut d);
+        d.press(pos2(200., 150.));
+        d.release(pos2(200., 150.));
+        let selection = d.selection();
+        assert!(d.nudge(egui::vec2(0.0, 1.0)));
+        assert_eq!(
+            d.annotations().iter().next().unwrap().ends(),
+            Some((pos2(150., 151.), pos2(300., 151.)))
+        );
+        assert_eq!(d.selection(), selection);
+        d.undo();
+        assert_eq!(
+            d.annotations().iter().next().unwrap().ends(),
+            Some((pos2(150., 150.), pos2(300., 150.)))
+        );
+    }
+
+    #[test]
+    fn nudging_leaves_a_recorded_or_whole_screen_selection_alone() {
+        let mut d = desk(CaptureMode::Area);
+        selected_area(&mut d);
+        d.set_recording(Some(Recording {
+            monitor: 0,
+            paused: false,
+            elapsed: std::time::Duration::ZERO,
+        }));
+        assert!(!d.nudge(egui::vec2(1.0, 0.0)));
+        let mut d = desk(CaptureMode::Screen);
+        d.press(pos2(10., 10.));
+        d.release(pos2(10., 10.));
+        assert!(!d.nudge(egui::vec2(1.0, 0.0)));
     }
 
     #[test]

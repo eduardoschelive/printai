@@ -634,6 +634,9 @@ struct Input {
     redo: bool,
     delete: bool,
     record: bool,
+    /// Arrow keys: move the picked drawing or the selection by this many
+    /// pixels.
+    nudge: Option<Vec2>,
     action: Option<Action>,
     right_click: bool,
     double_click: bool,
@@ -678,6 +681,19 @@ fn read_input(ctx: &egui::Context, keys: &Keymap) -> Input {
             redo: commands.contains(&Command::Redo),
             delete: commands.contains(&Command::Delete),
             record: commands.contains(&Command::Record),
+            nudge: {
+                let step = if i.modifiers.shift { 10.0 } else { 1.0 };
+                let d = [
+                    (Key::ArrowLeft, vec2(-step, 0.0)),
+                    (Key::ArrowRight, vec2(step, 0.0)),
+                    (Key::ArrowUp, vec2(0.0, -step)),
+                    (Key::ArrowDown, vec2(0.0, step)),
+                ]
+                .into_iter()
+                .filter(|(key, _)| !i.modifiers.command && i.key_pressed(*key))
+                .fold(Vec2::ZERO, |sum, (_, d)| sum + d);
+                (d != Vec2::ZERO).then_some(d)
+            },
             action,
             right_click: i.pointer.button_pressed(PointerButton::Secondary),
             double_click: i.pointer.button_double_clicked(PointerButton::Primary),
@@ -778,6 +794,9 @@ fn handle_input(
     }
     if input.delete {
         desk.delete_picked();
+    }
+    if let Some(d) = input.nudge {
+        desk.nudge(d);
     }
     if let Some(action) = input.action
         && can_finish(desk)
@@ -3098,6 +3117,25 @@ mod tests {
         assert!(!h.texts.iter().any(|s| s.contains("to edit")), "not yet");
         h.frame_at(t + 1.0, vec![]);
         assert!(h.texts.iter().any(|s| s == "Double-click to edit"));
+    }
+
+    #[test]
+    fn arrow_keys_nudge_the_selection_shift_by_ten() {
+        let mut h = Harness::new();
+        select(&mut h);
+        h.frame(vec![key(Key::ArrowRight)]);
+        h.frame_with(
+            Modifiers::SHIFT,
+            vec![key_with(Key::ArrowDown, Modifiers::SHIFT)],
+        );
+        assert_eq!(
+            h.desk.confirm(),
+            Some(DeskRect {
+                x: SELECTED.x + 1,
+                y: SELECTED.y + 10,
+                ..SELECTED
+            })
+        );
     }
 
     #[test]
