@@ -23,17 +23,26 @@ mod windows_encoder {
     use printai_editor::recording::store::FrameReader;
     use std::path::Path;
     use windows::Win32::Media::MediaFoundation::{
+        CODECAPI_AVEncCommonQuality, CODECAPI_AVEncCommonRateControlMode, IMFAttributes,
         IMFMediaType, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
         MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
-        MF_VERSION, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
+        MF_VERSION, MFCreateAttributes, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
         MFCreateSinkWriterFromURL, MFMediaType_Video, MFSTARTUP_FULL, MFShutdown, MFStartup,
         MFVideoFormat_H264, MFVideoFormat_RGB32, MFVideoInterlace_Progressive,
+        eAVEncCommonRateControlMode_Quality,
     };
     use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
     use windows::core::{GUID, HSTRING};
 
     /// The frame rate the file announces (frames carry their own times).
     const FPS: u64 = 20;
+
+    /// The encoder's quality, 0 to 100, which it keeps whatever the
+    /// picture does. A fixed bitrate starved every frame between two
+    /// keyframes as soon as much moved (a game, a scrolling page) and left
+    /// them smeared; at 80 they stay close to the screen, and a still
+    /// screen still costs next to nothing.
+    const QUALITY: u32 = 80;
 
     /// COM and Media Foundation, started for this thread and shut down
     /// when dropped, on every path out.
@@ -88,6 +97,22 @@ mod windows_encoder {
         }
     }
 
+    /// The encoder settings: quality based, not a fixed bitrate.
+    fn encoding_parameters() -> windows::core::Result<IMFAttributes> {
+        let mut params = None;
+        // SAFETY: a fresh attribute store, filled with values.
+        unsafe {
+            MFCreateAttributes(&mut params, 2)?;
+            let params = params.ok_or_else(windows::core::Error::empty)?;
+            params.SetUINT32(
+                &CODECAPI_AVEncCommonRateControlMode,
+                eAVEncCommonRateControlMode_Quality.0 as u32,
+            )?;
+            params.SetUINT32(&CODECAPI_AVEncCommonQuality, QUALITY)?;
+            Ok(params)
+        }
+    }
+
     /// Turns a Media Foundation error into a message saying what failed.
     fn fail(what: &'static str) -> impl Fn(windows::core::Error) -> String {
         move |e| format!("{what}: {e}")
@@ -110,6 +135,7 @@ mod windows_encoder {
         // attributes are passed.
         let writer = unsafe { MFCreateSinkWriterFromURL(&url, None, None) }
             .map_err(fail("creating the video file"))?;
+        // Only a hint for the file's header: the encoder aims at QUALITY.
         let bitrate = (width * height * 4).clamp(1_000_000, 12_000_000);
         let output =
             video_type(&MFVideoFormat_H264, width, height).map_err(fail("describing the video"))?;
@@ -125,9 +151,16 @@ mod windows_encoder {
         // SAFETY: setting a UINT32 attribute on a live media type.
         unsafe { input.SetUINT32(&MF_MT_DEFAULT_STRIDE, width * 4) }
             .map_err(fail("setting the frame layout"))?;
-        // SAFETY: live writer and input type; no encoding parameters.
-        unsafe { writer.SetInputMediaType(stream, &input, None) }
-            .map_err(fail("setting the frame format"))?;
+        // An encoder that turns the settings down still gets to encode,
+        // at its default fixed bitrate.
+        let params = encoding_parameters().map_err(fail("describing the encoding"))?;
+        // SAFETY: live writer, input type and attribute store.
+        let tuned = unsafe { writer.SetInputMediaType(stream, &input, &params) };
+        if tuned.is_err() {
+            // SAFETY: as above, without encoding parameters.
+            unsafe { writer.SetInputMediaType(stream, &input, None) }
+                .map_err(fail("setting the frame format"))?;
+        }
         // SAFETY: the writer is fully configured.
         unsafe { writer.BeginWriting() }.map_err(fail("starting the video"))?;
 
