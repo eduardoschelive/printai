@@ -2824,6 +2824,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "printai-shots"
+version = "0.1.0"
+dependencies = [
+ "egui",
+ "image",
+ "printai_editor",
+]
+
+[[package]]
 name = "printai_editor"
 version = "0.1.0"
 dependencies = [

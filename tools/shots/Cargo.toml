@@ -1,0 +1,15 @@
+[package]
+name = "printai-shots"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+description = "Renders printai's real UI headless into the README's pictures."
+
+[dependencies]
+egui = { version = "0.38.0", default-features = false, features = ["default_fonts"] }
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+printai_editor = { path = "../../crates/editor" }

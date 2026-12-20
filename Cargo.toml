@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/editor", "tools/icon"]
+members = [".", "crates/editor", "tools/icon", "tools/shots"]
 
 [workspace.package]
 edition = "2024"

@@ -1,12 +1,25 @@
 <p align="center">
-  <img src="assets/icon/printai.svg" width="96" alt="printaí icon">
+  <img src="assets/icon/printai.svg" width="112" alt="printaí icon">
 </p>
 
 <h1 align="center">printaí</h1>
 
-<p align="center">A small screenshot tool for Windows. Press PrintScreen, grab a piece of the screen, scribble on it, paste it somewhere.</p>
+<p align="center">
+  A small screenshot tool for Windows.<br>
+  Press PrintScreen, grab a piece of the screen, scribble on it, paste it somewhere.
+</p>
 
----
+<p align="center">
+  <a href="#what-it-does">What it does</a> ·
+  <a href="#shortcuts">Shortcuts</a> ·
+  <a href="#settings">Settings</a> ·
+  <a href="#install">Install</a> ·
+  <a href="#building">Building</a>
+</p>
+
+<p align="center">
+  <img src="assets/readme/capture.png" alt="printaí's capture overlay: an area selected over an app, with three numbered steps, a red box, and the editing bar under the selection">
+</p>
 
 I wanted something that opens the instant I hit PrintScreen, lets me draw an arrow or a box without opening another app, and then gets out of the way. So I wrote my own. It sits in the tray, takes over the PrintScreen key, and that's about it.
 
@@ -16,41 +29,68 @@ The name is a Brazilian thing: "printa aí" is roughly "screenshot that".
 
 Press **PrintScreen** and the screen freezes under a dim overlay. From there:
 
-- **Pick what to capture.** A bar at the top switches between *Area* (drag a rectangle), *Screen* (click a monitor) and *All screens* (everything, laid out like your monitors are). Keys **1**, **2** and **3** do the same.
-- **Draw on it.** Rectangles, ellipses, lines, arrows, a pen, text and numbered steps (each click places the next number and lets you type what it's about). Hold **Shift** for squares, circles and straight lines. Lines and arrows bend when you drag their middle handle. Double-clicking text edits it, and double-clicking any other shape lets you write in the middle of it, whatever tool you have. Click a drawing with the move tool and **Delete** takes it away.
-- **Arrange the bar.** *Settings > Toolbar* shows, hides and reorders its buttons, and picks the tool a capture starts with.
-- **Make the colors yours.** The colors on offer are yours to arrange in *Settings > Colors*: change, add or remove them (up to 24). Besides them and the 3 widths, the button at the end of each popover holds one color and one width of your own: it opens a color picker (with a hex field and your recent colors) or a width slider right there. They stick around for next time.
-- **Copy or save.** **Enter** copies to the clipboard by default (or saves, or both: your call in Settings), **Ctrl+C** always copies. **Ctrl+S** saves a PNG or JPG, **Ctrl+Shift+S** asks where.
+- **Pick what to capture.** A bar at the top switches between *Area* (drag a rectangle), *Screen* (click a monitor) and *All screens* (everything, laid out like your monitors are). Keys **1**, **2** and **3** do the same, and a magnifier by the cursor helps you land on the exact pixel.
+- **Draw on it.** Rectangles, ellipses, lines, arrows, a pen, text, and numbered steps: each click places the next number and lets you type what it's about, which is handy for "do this, then this" pictures. Hold **Shift** for squares, circles and straight lines. Lines and arrows bend when you drag their middle handle.
+- **Fix it up.** Double-click any text to edit it, or any other shape to write in the middle of it, whatever tool you have. Things you can edit get an outline and a hint when you point at them. Click a drawing with the move tool and **Delete** takes it away; **Ctrl+Z** brings it back.
+- **Copy or save.** **Enter** copies to the clipboard by default (or saves, or both: your call), **Ctrl+C** always copies. **Ctrl+S** saves a PNG or JPG, **Ctrl+Shift+S** asks where.
+- **Or record it.** **Record** (**Ctrl+R**) records the area instead, with the same screen: you can keep using the app under it with the move tool, and anything you draw shows up in the recording as you draw it, cursor included. Record again (or PrintScreen) pauses; paused, Save or Copy turns it into a GIF when it's short and an MP4 when it's long. Copy puts the file on the clipboard, ready to paste into a chat.
 
-A few other things that turned out to matter:
+### Colors
+
+<img src="assets/readme/color-picker.png" width="420" align="right" alt="The color popover open on the editing bar, with the color picker, a hex field and the recent colors">
+
+The color popover has your palette, and the button at its end holds one color of your own: it opens a picker right there, with a hex field and the last colors you made. The width popover works the same way, with a slider.
+
+The palette itself is yours too: *Settings > Colors* changes, adds and removes colors (up to 24, with a heads-up past 12, when the popover starts to get wide).
+
+Everything you pick sticks around for next time.
+
+<br clear="right">
+
+### A few other things that turned out to matter
 
 - Selections can cross monitors, and you can move them around after drawing.
 - Pressing PrintScreen again while the overlay is open grabs a fresh image and keeps your selection.
 - It remembers your last color, width and capture mode.
-- A magnifier by the cursor helps you land on the exact pixel while picking an area.
 - From the tray, a capture can wait a few seconds first, to catch menus that close when you press a key.
 - Win+PrtSc and Alt+PrtSc are left alone, so the Windows ones still work.
 
-### Shortcuts
+## Shortcuts
 
-These are the defaults; *Settings > Shortcuts* changes any of them (Enter and Esc stay put).
+These are the defaults. Each one can be changed in Settings, next to what it does: the tools' keys in *Toolbar*, the mode keys in *Capture*, Delete in *Drawing*, and save and copy in *Saving*. Enter and Esc stay put.
 
 | Key | What it does |
 |---|---|
+| **1**, **2**, **3** | Area, Screen, All screens |
 | **V** | Move tool: drag drawings, or drag the selection itself |
 | **R**, **E**, **L**, **A**, **P**, **T**, **S** | Rectangle, ellipse, line, arrow, pen, text, step |
 | **Shift** while drawing | Squares, circles, 45° lines |
-| **1**, **2**, **3** | Area, Screen, All screens |
 | **Ctrl+Z** / **Ctrl+Y** | Undo / redo |
 | **Delete** | Delete the drawing picked with the move tool |
 | **Enter** | Copy and close (or what you set it to) |
 | **Ctrl+C** | Copy and close |
 | **Ctrl+S** / **Ctrl+Shift+S** | Save / save as |
+| **Ctrl+R** | Record the area; again to pause and resume |
 | **Esc**, right click | Cancel |
 
-### Settings
+## Settings
 
-Right click the tray icon and pick *Settings…*. There you can make it start with Windows, choose which mode it opens in and what Enter does, set the default color and width, arrange the toolbar and the palette, pick the folder, format and file name for saved screenshots, and a couple of smaller things. Changes apply right away, there's no save button.
+<img src="assets/readme/tray-menu.png" width="174" align="right" alt="printaí's tray menu: Take screenshot, Settings, Quit">
+
+Right click the tray icon and pick *Settings…*. Changes apply right away, there's no save button.
+
+- **General**: start with Windows, and the PrintScreen conflict with Snipping Tool (see below).
+- **Capture**: the mode it opens in, what Enter does, a delay for captures from the tray, the hints, the magnifier and the mode keys.
+- **Drawing**: the default color and width, whether the last ones you used become the new default, and the Delete key.
+- **Toolbar**: which buttons the editing bar shows, in what order (drag them), their keys (click one and press the new keys), and the tool a capture starts with.
+- **Colors**: the palette.
+- **Saving**: the folder, PNG or JPG, the file name (`{date}` and `{time}` fill in), whether saving also copies, and the save and copy keys.
+- **Recording**: GIF, MP4 or Auto (GIF up to 5, 10, 15 or 30 seconds, MP4 beyond), and the Record key.
+
+<p align="center">
+  <img src="assets/readme/settings-toolbar.png" width="49%" alt="Settings, Toolbar: the editing bar's buttons in a list, each with a switch, a shortcut and a 'starts with' choice">
+  <img src="assets/readme/settings-colors.png" width="49%" alt="Settings, Colors: the palette as a grid of tiles with an add tile">
+</p>
 
 If you turn on *Start with Windows*, printaí adds its own entry under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` pointing at wherever the `.exe` is right now. So put it somewhere permanent first.
 
@@ -81,16 +121,17 @@ cargo test --workspace --target x86_64-pc-windows-gnu  # everything, needs Windo
 
 ### How the code is laid out
 
-- `crates/editor` is everything you see: the overlay, selection, drawings, the settings screen and the PNG export. It's built on egui and winit and doesn't touch any Windows API, so it builds and tests on Linux.
+- `crates/editor` is everything you see: the overlay, selection, drawings, the settings screen, the tray menu and the image export. It's built on egui and winit and doesn't touch any Windows API, so it builds and tests on Linux.
 - `src/` is the app itself, and `src/platform/` holds the Windows-specific parts: the keyboard hook, tray, screen capture, clipboard and registry.
 - `tools/icon` regenerates `assets/icon/printai.ico` from the SVGs next to it (`cargo run -p printai-icon`).
+- `tools/shots` draws the pictures in this README (`cargo run -p printai-shots --release`). They aren't screenshots: it runs the real UI code headless over a made-up desktop and paints egui's output on the CPU, so they stay in step with the app.
 
 ## Where things are
 
 | What | Where |
 |---|---|
 | Settings | `%APPDATA%\printai\config.txt` |
-| Log | `%APPDATA%\printai\printai.log` |
+| Log | `%APPDATA%\printai\printai.log` (*Settings > About* opens the folder) |
 | Screenshots | `Pictures\Screenshots`, unless you picked another folder |
 
 If PrintScreen does nothing, the log is the first place to look. Only one copy runs at a time, so a second one just quits.
