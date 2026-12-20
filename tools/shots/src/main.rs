@@ -43,8 +43,18 @@ fn run(out: &Path) -> Result<(), String> {
     let font = font.as_deref();
     let desktop = mock_desktop(font);
 
-    capture_scene(&desktop, font, false)?.save(&out.join("capture.png"))?;
-    let (picker, crop) = (capture_scene(&desktop, font, true)?, picker_crop());
+    capture_scene(&desktop, font, Shot::Capture)?.save(&out.join("capture.png"))?;
+    for (shot, name) in [
+        (Shot::Recording { paused: false }, "recording.png"),
+        (Shot::Recording { paused: true }, "recording-paused.png"),
+    ] {
+        let canvas = capture_scene(&desktop, font, shot)?;
+        if let Some(dir) = std::env::var_os("PRINTAI_SHOTS_FULL") {
+            canvas.save(&PathBuf::from(dir).join(name))?;
+        }
+        canvas.crop(bar_crop()).save(&out.join(name))?;
+    }
+    let (picker, crop) = (capture_scene(&desktop, font, Shot::Picker)?, picker_crop());
     picker.crop(crop).save(&out.join("color-picker.png"))?;
     settings_scene(font, Section::Toolbar)?.save(&out.join("settings-toolbar.png"))?;
     settings_scene(font, Section::Colors)?.save(&out.join("settings-colors.png"))?;
@@ -419,7 +429,20 @@ fn annotate(desk: &mut Desktop) {
     desk.pointer_moved(0, None);
 }
 
-fn capture_scene(desktop: &Canvas, font: Option<&[u8]>, picker: bool) -> Result<Canvas, String> {
+/// Which capture picture to draw.
+#[derive(Clone, Copy, PartialEq)]
+enum Shot {
+    Capture,
+    /// With the color popover and its picker open.
+    Picker,
+    /// While recording (the bar and the timer).
+    Recording {
+        paused: bool,
+    },
+}
+
+fn capture_scene(desktop: &Canvas, font: Option<&[u8]>, shot: Shot) -> Result<Canvas, String> {
+    let picker = shot == Shot::Picker;
     let mut r = Renderer::new(SCREEN, PPP, font);
     let (w, h) = (desktop.width, desktop.height);
     let rgba = desktop.to_rgba();
@@ -446,6 +469,14 @@ fn capture_scene(desktop: &Canvas, font: Option<&[u8]>, picker: bool) -> Result<
     desk.set_palette(Palette::default());
     desk.set_toolbar(Toolbar::default());
     annotate(&mut desk);
+    if let Shot::Recording { paused } = shot {
+        desk.set_recording(Some(printai_editor::desktop::Recording {
+            monitor: 0,
+            paused,
+            elapsed: std::time::Duration::from_secs(7),
+        }));
+        desk.set_tool(Tool::Move);
+    }
     if picker {
         let mut custom = Custom::default();
         custom.set_recent_parts(&[
@@ -517,6 +548,20 @@ fn click(
     frame(r, 0.05, vec![egui::Event::PointerMoved(at)]);
     frame(r, 0.05, vec![button(true)]);
     frame(r, 0.05, vec![button(false)]);
+}
+
+/// The bar and the area's bottom, where recording shows.
+fn bar_crop() -> [usize; 4] {
+    let screen = Rect::from_min_size(Pos2::ZERO, SCREEN);
+    let bar = edit_bar(selection(), screen, &Toolbar::default());
+    let area = bar.panel.expand2(vec2(24.0, 18.0)).intersect(screen);
+    let at = |v: f32| (v * PPP).round().max(0.0) as usize;
+    [
+        at(area.left()),
+        at(area.top()),
+        at(area.width()),
+        at(area.height()),
+    ]
 }
 
 /// The part of the picker scene the README shows: the color popover with

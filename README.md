@@ -35,6 +35,8 @@ Press **PrintScreen** and the screen freezes under a dim overlay. From there:
 - **Copy or save.** **Enter** copies to the clipboard by default (or saves, or both: your call), **Ctrl+C** always copies. **Ctrl+S** saves a PNG or JPG, **Ctrl+Shift+S** asks where.
 - **Or record it.** **Record** (**Ctrl+R**) records the area instead, with the same screen: you can keep using the app under it with the move tool, and anything you draw shows up in the recording as you draw it, cursor included. Record again (or PrintScreen) pauses; paused, Save or Copy turns it into a GIF when it's short and an MP4 when it's long. Copy puts the file on the clipboard, ready to paste into a chat.
 
+  <img src="assets/readme/recording.png" width="560" alt="The editing bar while recording: the Record button, now a pause button on a soft red, and Save dimmed until the recording is paused">
+
 ### Colors
 
 <img src="assets/readme/color-picker.png" width="420" align="right" alt="The color popover open on the editing bar, with the color picker, a hex field and the recent colors">

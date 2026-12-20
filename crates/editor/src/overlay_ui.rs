@@ -1224,16 +1224,21 @@ fn paint(
         let controls_here = desk.controls_monitor() == view.monitor;
         let avoid = controls_here.then(|| mode_bar_area(screen));
         let local = map.rect_to_local(rect);
-        // While recording it tells the time instead.
-        let (text, color) = match recording {
+        // While recording it tells the time instead, after a red dot (a
+        // pause mark when paused).
+        let (text, mark) = match recording {
             Some(r) => {
                 let secs = r.elapsed.as_secs();
-                let mark = if r.paused { "❚❚" } else { "●" };
-                (format!("{mark} {}:{:02}", secs / 60, secs % 60), RECORD)
+                let mark = if r.paused {
+                    TimeMark::Paused
+                } else {
+                    TimeMark::Recording(record_pulse(now))
+                };
+                (format!("{}:{:02}", secs / 60, secs % 60), Some(mark))
             }
-            None => (format!("{} × {}", size.w, size.h), TEXT),
+            None => (format!("{} × {}", size.w, size.h), None),
         };
-        paint_size_label(painter, screen, view, local, (&text, color), avoid, fade);
+        paint_size_label(painter, screen, view, local, (&text, mark), avoid, fade);
     }
     // The magnifier, while an area is being picked.
     let picking = !desk.has_selection() || (desk.is_dragging() && !desk.is_moving());
@@ -1457,10 +1462,19 @@ fn paint(
                         view,
                         bar,
                         rect,
-                        &if button == BarButton::Record && desk.recordable_monitor().is_none() {
-                            "Recording works on one screen".to_owned()
-                        } else {
-                            tooltip(button, desk.enter_action(), desk.keymap())
+                        &match (button, desk.recording()) {
+                            (BarButton::Record, _) if desk.recordable_monitor().is_none() => {
+                                "Recording works on one screen".to_owned()
+                            }
+                            // It says what a click does.
+                            (BarButton::Record, Some(r)) => {
+                                tooltip(button, desk.enter_action(), desk.keymap()).replacen(
+                                    "Record",
+                                    if r.paused { "Resume" } else { "Pause" },
+                                    1,
+                                )
+                            }
+                            _ => tooltip(button, desk.enter_action(), desk.keymap()),
                         },
                         appear * fade,
                     );
@@ -1721,21 +1735,58 @@ fn paint_size_label(
     screen: Rect,
     view: &OverlayView,
     rect: Rect,
-    (text, color): (&str, Color32),
+    (text, mark): (&str, Option<TimeMark>),
     avoid: Option<Rect>,
     fade: f32,
 ) {
     if fade <= 0.0 {
         return;
     }
+    let color = TEXT;
     let galley = painter.layout_no_wrap(
         text.to_owned(),
         FontId::proportional(12.0),
         color.gamma_multiply(fade),
     );
-    let label = size_label_rect(rect, galley.size() + vec2(16.0, 8.0), screen, avoid);
+    // Room for the mark before the time.
+    let mark_room = if mark.is_some() { 14.0 } else { 0.0 };
+    let size = galley.size() + vec2(16.0 + mark_room, 8.0);
+    let label = size_label_rect(rect, size, screen, avoid);
     glass(painter, screen, view, label, BUTTON_RADIUS, fade);
-    painter.galley(label.center() - galley.size() / 2.0, galley, color);
+    let text_left = label.left() + 8.0 + mark_room;
+    if let Some(mark) = mark {
+        let c = pos2(label.left() + 8.0 + 4.5, label.center().y);
+        match mark {
+            TimeMark::Recording(pulse) => {
+                painter.circle_filled(c, 4.0, RECORD.gamma_multiply(fade * (0.5 + 0.5 * pulse)));
+            }
+            TimeMark::Paused => {
+                for dx in [-2.0, 2.0] {
+                    let bar = Rect::from_center_size(c + vec2(dx, 0.0), vec2(2.4, 8.0));
+                    painter.rect_filled(bar, 1.0, RECORD.gamma_multiply(fade));
+                }
+            }
+        }
+    }
+    painter.galley(
+        pos2(text_left, label.center().y - galley.size().y / 2.0),
+        galley,
+        color,
+    );
+}
+
+/// The mark before a recording's time.
+#[derive(Debug, Clone, Copy)]
+enum TimeMark {
+    /// A red dot, at this point of its pulse (0..=1).
+    Recording(f32),
+    Paused,
+}
+
+/// Where the recording pulse is at `now`: 0..=1, once per `RECORD_PULSE`.
+fn record_pulse(now: f64) -> f32 {
+    let t = (now % RECORD_PULSE) / RECORD_PULSE * std::f64::consts::TAU;
+    (0.5 + 0.5 * t.cos()) as f32
 }
 
 /// How to edit the drawing outlined by `area`: a glass pill under it, or
@@ -2109,16 +2160,26 @@ fn paint_edit_bar(
         let dim = if can_finish(bv.desk) { 1.0 } else { 0.35 };
         painter.rect_filled(copy, BUTTON_RADIUS, fill.gamma_multiply(alpha * dim));
     }
-    // Record: red while recording, pulsing until paused.
+    // Record, while recording: a soft red that breathes, held still when
+    // paused, with a red edge.
     if let (Some(rec), Some(button)) = (bv.desk.recording(), bar.rect(BarButton::Record).map(grow))
     {
-        let pulse = if rec.paused {
-            1.0
+        let strength = if rec.paused {
+            0.22
         } else {
-            let t = (bv.now % RECORD_PULSE) / RECORD_PULSE * std::f64::consts::TAU;
-            0.55 + 0.45 * (0.5 + 0.5 * t.cos()) as f32
+            0.2 + 0.25 * record_pulse(bv.now)
         };
-        painter.rect_filled(button, BUTTON_RADIUS, RECORD.gamma_multiply(alpha * pulse));
+        painter.rect_filled(
+            button,
+            BUTTON_RADIUS,
+            RECORD.gamma_multiply(alpha * strength),
+        );
+        painter.rect_stroke(
+            button,
+            BUTTON_RADIUS,
+            Stroke::new(1.0, RECORD.gamma_multiply(alpha * 0.8)),
+            StrokeKind::Inside,
+        );
     }
 
     let annotations = bv.desk.annotations();
@@ -2145,19 +2206,16 @@ fn paint_edit_bar(
         let active = *button == BarButton::Tool(bv.desk.tool())
             || *button == BarButton::Copy
             || (*button == BarButton::Record && recording.is_some());
-        let color = match button {
-            BarButton::Record if recording.is_none() => RECORD,
-            _ if active => Color32::WHITE,
-            _ => TEXT,
-        };
+        let color = if active { Color32::WHITE } else { TEXT };
         let color = color.gamma_multiply(alpha * if enabled { 1.0 } else { 0.35 });
         let icon = Rect::from_center_size(rect.center(), vec2(ICON, ICON) * scale);
-        if *button == BarButton::Record && recording.is_some_and(|r| r.paused) {
-            // Paused: two bars.
-            for dx in [-2.5, 2.5] {
+        // The Record button shows what a click does: pause while recording,
+        // record (resume) otherwise.
+        if *button == BarButton::Record && recording.is_some_and(|r| !r.paused) {
+            for dx in [-2.6, 2.6] {
                 let bar = Rect::from_center_size(
                     icon.center() + vec2(dx * scale, 0.0),
-                    vec2(2.6, 10.0) * scale,
+                    vec2(2.8, 10.0) * scale,
                 );
                 painter.rect_filled(bar, 1.0, color);
             }
@@ -2275,8 +2333,10 @@ pub(crate) fn paint_bar_icon(
             painter.add(Shape::line(points, stroke));
             head(center + vec2(-5.0 * flip, 3.2) * s, vec2(0.0, 1.0));
         }
+        // The record symbol: a ring around a red dot.
         BarButton::Record => {
-            painter.circle_filled(c, 5.0 * s, color);
+            painter.circle_stroke(c, 6.4 * s, stroke);
+            painter.circle_filled(c, 3.6 * s, RECORD.gamma_multiply(alpha));
         }
         BarButton::Cancel => {
             let stroke = Stroke::new(2.0, CANCEL.gamma_multiply(alpha));
@@ -3094,10 +3154,31 @@ mod tests {
         assert_eq!(h.frame(click(r.x, r.y)), Some(OverlayOutcome::Record));
         record(&mut h, false, 3);
         h.frame(vec![]);
-        assert!(h.texts.iter().any(|t| t == "● 0:03"), "{:?}", h.texts);
+        // The dot or pause mark is drawn, not typed: no font has to have it.
+        assert!(h.texts.iter().any(|t| t == "0:03"), "{:?}", h.texts);
         record(&mut h, true, 65);
         h.frame(vec![]);
-        assert!(h.texts.iter().any(|t| t == "❚❚ 1:05"), "{:?}", h.texts);
+        assert!(h.texts.iter().any(|t| t == "1:05"), "{:?}", h.texts);
+    }
+
+    #[test]
+    fn the_record_button_says_what_a_click_does() {
+        let mut h = Harness::new();
+        select(&mut h);
+        let r = bar_button(BarButton::Record);
+        let tip = |h: &mut Harness| {
+            let t = h.time;
+            h.frame_at(t + 0.05, vec![moved(r.x, r.y)]);
+            h.frame_at(t + 1.0, vec![]);
+            h.texts.iter().find(|t| t.contains("Ctrl+R")).cloned()
+        };
+        assert_eq!(tip(&mut h).as_deref(), Some("Record  Ctrl+R"));
+        record(&mut h, false, 1);
+        h.frame(vec![moved(0., 0.)]);
+        assert_eq!(tip(&mut h).as_deref(), Some("Pause  Ctrl+R"));
+        record(&mut h, true, 1);
+        h.frame(vec![moved(0., 0.)]);
+        assert_eq!(tip(&mut h).as_deref(), Some("Resume  Ctrl+R"));
     }
 
     #[test]
