@@ -30,6 +30,15 @@ pub enum Handle {
     End,
 }
 
+/// A recording in progress over the selection: on which monitor, whether
+/// it is paused, and how much has been recorded so far.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Recording {
+    pub monitor: usize,
+    pub paused: bool,
+    pub elapsed: std::time::Duration,
+}
+
 /// How the drawing under the pointer can be edited, for the hint shown
 /// over it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,6 +118,8 @@ pub struct Desktop {
     toolbar: Toolbar,
     /// What Enter does, for the hints.
     enter_action: EnterAction,
+    /// The recording in progress, if any.
+    recording: Option<Recording>,
     /// The shortcuts.
     keymap: Keymap,
     /// Show the magnifier while selecting.
@@ -165,6 +176,7 @@ impl Desktop {
             palette: Palette::default(),
             toolbar: Toolbar::default(),
             enter_action: EnterAction::default(),
+            recording: None,
             keymap: Keymap::default(),
             magnifier: false,
             custom: Custom::default(),
@@ -408,6 +420,24 @@ impl Desktop {
             Some((index, _)) => self.annotations.restyle(*index, self.style),
             None => self.annotations.restyle_drawing(self.style),
         }
+    }
+
+    pub fn recording(&self) -> Option<&Recording> {
+        self.recording.as_ref()
+    }
+
+    pub fn set_recording(&mut self, recording: Option<Recording>) {
+        if self.recording != recording {
+            self.recording = recording;
+            self.changed();
+        }
+    }
+
+    /// The monitor the selection lies on, when it lies on just one (only
+    /// such a selection can be recorded).
+    pub fn recordable_monitor(&self) -> Option<usize> {
+        let sel = self.selected?;
+        self.monitors.iter().position(|m| m.contains_rect(sel))
     }
 
     pub fn enter_action(&self) -> EnterAction {
@@ -763,6 +793,11 @@ impl Desktop {
             let p = self.clamp_to_selection(p);
             self.annotations.begin(self.tool, p, self.style);
             self.changed();
+            return;
+        }
+        // A recording keeps its area: the selection can't be moved or
+        // replaced (drawings still can, above).
+        if self.recording.is_some() {
             return;
         }
         let before = self.selected;
@@ -1444,6 +1479,28 @@ mod tests {
             d.editing_text().unwrap().1,
             crate::annotation::text_size(3.0)
         );
+    }
+
+    #[test]
+    fn while_recording_drawings_move_but_the_selection_stays() {
+        let mut d = desk(CaptureMode::Area);
+        arrow_then_move_tool(&mut d);
+        let selection = d.selection();
+        d.set_recording(Some(Recording {
+            monitor: 0,
+            paused: false,
+            elapsed: std::time::Duration::ZERO,
+        }));
+        // On the arrow: it moves.
+        drag(&mut d, (200., 150.), (200., 180.));
+        assert_eq!(
+            d.annotations().iter().next().unwrap().ends(),
+            Some((pos2(150., 180.), pos2(300., 180.)))
+        );
+        // Inside the area, off the arrow, and outside it: nothing moves.
+        drag(&mut d, (120., 120.), (160., 160.));
+        drag(&mut d, (600., 600.), (700., 700.));
+        assert_eq!(d.selection(), selection);
     }
 
     #[test]

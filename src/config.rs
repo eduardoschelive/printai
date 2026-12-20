@@ -4,7 +4,8 @@ use printai_editor::annotation::{Custom, MAX_WIDTH, MIN_WIDTH, Palette, Tool};
 use printai_editor::edit_bar::Toolbar;
 use printai_editor::keys::Keymap;
 use printai_editor::options::{
-    DEFAULT_FILE_NAME, EnterAction, ImageFormat, TRAY_DELAYS, file_name_problem,
+    DEFAULT_FILE_NAME, EnterAction, GIF_LIMITS, ImageFormat, RecordFormat, TRAY_DELAYS,
+    file_name_problem,
 };
 use printai_editor::overlay_ui::CaptureMode;
 use std::path::{Path, PathBuf};
@@ -49,6 +50,10 @@ pub struct Config {
     pub file_name: String,
     /// The capture's shortcuts.
     pub keymap: Keymap,
+    /// What a finished recording becomes.
+    pub record_format: RecordFormat,
+    /// The longest recording, in seconds, Auto keeps as GIF.
+    pub gif_limit: u32,
 }
 
 impl Default for Config {
@@ -73,6 +78,8 @@ impl Default for Config {
             format: ImageFormat::Png,
             file_name: DEFAULT_FILE_NAME.to_owned(),
             keymap: Keymap::default(),
+            record_format: RecordFormat::Auto,
+            gif_limit: 10,
         }
     }
 }
@@ -160,6 +167,18 @@ pub fn parse(text: &str) -> Config {
             }
             "toolbar" => config.toolbar = Toolbar::from_config(value),
             "keys" => config.keymap = Keymap::from_config(value),
+            "record_format" => {
+                if let Some(format) = RecordFormat::from_key(value) {
+                    config.record_format = format;
+                }
+            }
+            "gif_limit" => {
+                if let Ok(seconds) = value.parse()
+                    && GIF_LIMITS.contains(&seconds)
+                {
+                    config.gif_limit = seconds;
+                }
+            }
             "start_tool" => {
                 if let Some(tool) = Tool::from_key(value) {
                     config.start_tool = tool;
@@ -254,7 +273,7 @@ pub fn render(config: &Config) -> String {
     }
     out += &format!(
         "toolbar = {}\nstart_tool = {}\nenter_action = {}\ntray_delay = {}\nmagnifier = {}\n\
-         format = {}\nfile_name = {}\nkeys = {}\n",
+         format = {}\nfile_name = {}\nkeys = {}\nrecord_format = {}\ngif_limit = {}\n",
         config.toolbar.to_config(),
         config.start_tool.key(),
         config.enter_action.key(),
@@ -263,6 +282,8 @@ pub fn render(config: &Config) -> String {
         config.format.extension(),
         config.file_name.trim(),
         config.keymap.to_config(),
+        config.record_format.key(),
+        config.gif_limit,
     );
     out
 }
@@ -401,8 +422,28 @@ mod tests {
             format: ImageFormat::Jpeg,
             file_name: "Shot {date} {time}".to_owned(),
             keymap: Keymap::from_config("rect:Ctrl+Z,step:,save_as:F12"),
+            record_format: RecordFormat::Gif,
+            gif_limit: 15,
         };
         assert_eq!(parse(&render(&config)), config);
+    }
+
+    #[test]
+    fn recording_options_round_trip() {
+        let config = Config {
+            record_format: RecordFormat::Mp4,
+            gif_limit: 30,
+            ..Config::default()
+        };
+        assert_eq!(parse(&render(&config)), config);
+        for text in ["gif_limit = 7", "record_format = webm"] {
+            assert_eq!(parse(text), Config::default(), "{text}");
+        }
+        let defaults = Config::default();
+        assert_eq!(
+            (defaults.record_format, defaults.gif_limit),
+            (RecordFormat::Auto, 10)
+        );
     }
 
     #[test]

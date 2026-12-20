@@ -3,7 +3,10 @@
 pub mod autostart;
 pub mod capture;
 pub mod clipboard;
+pub mod cursor;
 pub mod hotkey;
+pub mod mp4;
+pub mod record;
 pub mod save;
 pub mod snipping;
 pub mod tray;

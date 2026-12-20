@@ -12,7 +12,9 @@ use crate::annotation::{
 use crate::edit_bar::{BarButton, Toolbar};
 use crate::fonts::TEXT_FAMILY;
 use crate::keys::{Command, KeyCombo, Keymap};
-use crate::options::{EnterAction, ImageFormat, TRAY_DELAYS, file_name_problem};
+use crate::options::{
+    EnterAction, GIF_LIMITS, ImageFormat, RecordFormat, TRAY_DELAYS, file_name_problem,
+};
 use crate::overlay_ui::CaptureMode;
 use crate::picker::{self, Hsv};
 use egui::{
@@ -80,17 +82,19 @@ pub enum Section {
     Toolbar,
     Colors,
     Saving,
+    Recording,
     About,
 }
 
 impl Section {
-    pub const ALL: [Section; 7] = [
+    pub const ALL: [Section; 8] = [
         Self::General,
         Self::Capture,
         Self::Drawing,
         Self::Toolbar,
         Self::Colors,
         Self::Saving,
+        Self::Recording,
         Self::About,
     ];
 
@@ -102,6 +106,7 @@ impl Section {
             Self::Toolbar => "Toolbar",
             Self::Colors => "Colors",
             Self::Saving => "Saving",
+            Self::Recording => "Recording",
             Self::About => "About",
         }
     }
@@ -141,6 +146,10 @@ pub struct SettingsModel {
     pub file_name_example: String,
     /// The capture's shortcuts.
     pub keymap: Keymap,
+    /// What a finished recording becomes, and the longest one Auto keeps
+    /// as GIF (seconds).
+    pub record_format: RecordFormat,
+    pub gif_limit: u32,
 }
 
 /// What the user asked for; the app applies it.
@@ -192,6 +201,8 @@ pub enum SettingsAction {
     OpenLogFolder,
     /// Everything back to how printaí came.
     ResetSettings,
+    SetRecordFormat(RecordFormat),
+    SetGifLimit(u32),
     /// Give a command a key combination, or take it away.
     SetShortcut(Command, Option<KeyCombo>),
 }
@@ -289,6 +300,8 @@ const START_MODES: [&str; 4] = ["Last used", "Area", "Screen", "All screens"];
 const ENTER_ACTIONS: [&str; 3] = ["Copy", "Save", "Both"];
 const TRAY_DELAY_LABELS: [&str; 4] = ["Off", "3 s", "5 s", "10 s"];
 const FORMATS: [&str; 2] = ["PNG", "JPG"];
+const RECORD_FORMATS: [&str; 3] = ["Auto", "GIF", "MP4"];
+const GIF_LIMIT_LABELS: [&str; 4] = ["5 s", "10 s", "15 s", "30 s"];
 const FILE_NAME_WIDTH: f32 = 250.0;
 /// The toolbar list: a header line, then one line per button.
 const TOOLBAR_HEADER: f32 = 26.0;
@@ -309,6 +322,8 @@ pub enum Choice {
     EnterAction,
     TrayDelay,
     Format,
+    RecordFormat,
+    GifLimit,
 }
 
 impl Choice {
@@ -318,6 +333,8 @@ impl Choice {
             Self::EnterAction => &ENTER_ACTIONS,
             Self::TrayDelay => &TRAY_DELAY_LABELS,
             Self::Format => &FORMATS,
+            Self::RecordFormat => &RECORD_FORMATS,
+            Self::GifLimit => &GIF_LIMIT_LABELS,
         }
     }
 
@@ -336,6 +353,8 @@ impl Choice {
             Self::EnterAction => SettingsAction::SetEnterAction(EnterAction::ALL[i]),
             Self::TrayDelay => SettingsAction::SetTrayDelay(TRAY_DELAYS[i]),
             Self::Format => SettingsAction::SetFormat(ImageFormat::ALL[i]),
+            Self::RecordFormat => SettingsAction::SetRecordFormat(RecordFormat::ALL[i]),
+            Self::GifLimit => SettingsAction::SetGifLimit(GIF_LIMITS[i]),
         }
     }
 }
@@ -576,6 +595,35 @@ pub fn rows(section: Section, model: &SettingsModel) -> Vec<Row> {
                 Control::FileName(model.file_name.clone(), model.file_name_example.clone()),
             ),
         ],
+        Section::Recording => vec![
+            row(
+                "Format",
+                "Auto picks GIF for short recordings, MP4 for long ones.",
+                Control::Choice(
+                    Choice::RecordFormat,
+                    RecordFormat::ALL
+                        .iter()
+                        .position(|f| *f == model.record_format)
+                        .unwrap_or(0),
+                ),
+            ),
+            row(
+                "GIF up to",
+                "Longer recordings become MP4 in Auto.",
+                Control::Choice(
+                    Choice::GifLimit,
+                    GIF_LIMITS
+                        .iter()
+                        .position(|l| *l == model.gif_limit)
+                        .unwrap_or(1),
+                ),
+            ),
+            row(
+                "Record key",
+                "Starts, pauses and resumes a recording.",
+                Control::Keys(vec![("", Command::Record)], model.keymap.clone()),
+            ),
+        ],
         Section::About => vec![
             row("Made by", AUTHOR, Control::Link("GitHub", AUTHOR_PROFILE)),
             row(
@@ -638,7 +686,7 @@ pub fn segments(rect: Rect, n: usize) -> Vec<Rect> {
 }
 
 /// The sidebar's items, indexed by `Section as usize`.
-pub fn sidebar(screen: Rect) -> [(Section, Rect); 7] {
+pub fn sidebar(screen: Rect) -> [(Section, Rect); 8] {
     Section::ALL.map(|section| {
         // The first label sits level with the section heading.
         let top = screen.top() + TITLE_HEIGHT + 28.0;
@@ -1347,6 +1395,7 @@ fn button_command(button: BarButton) -> Option<Command> {
         BarButton::Redo => Some(Command::Redo),
         BarButton::Save => Some(Command::Save),
         BarButton::Copy => Some(Command::Copy),
+        BarButton::Record => Some(Command::Record),
         BarButton::Color | BarButton::Width | BarButton::Cancel => None,
     }
 }
@@ -2470,6 +2519,8 @@ mod tests {
             file_name: crate::options::DEFAULT_FILE_NAME.to_owned(),
             file_name_example: "printai-2026-12-17_08-30-00.png".to_owned(),
             keymap: Keymap::default(),
+            record_format: RecordFormat::Auto,
+            gif_limit: 10,
         }
     }
 
@@ -2932,6 +2983,37 @@ mod tests {
                 "{title}"
             );
         }
+    }
+
+    #[test]
+    fn the_recording_section_picks_format_and_gif_limit() {
+        let mut h = Harness::new();
+        h.open(Section::Recording);
+        let format = segments(h.control(0), 3);
+        assert_eq!(
+            h.click(format[2].center()),
+            vec![SettingsAction::SetRecordFormat(RecordFormat::Mp4)]
+        );
+        let limit = segments(h.control(1), 4);
+        assert_eq!(
+            h.click(limit[3].center()),
+            vec![SettingsAction::SetGifLimit(30)]
+        );
+    }
+
+    #[test]
+    fn the_record_key_is_changed_in_the_recording_section() {
+        let mut h = Harness::new();
+        h.open(Section::Recording);
+        let (_, pill) = key_cells(h.control(2), 1)[0];
+        h.click(pill.center());
+        assert_eq!(
+            press_key(&mut h, egui::Key::F9, Modifiers::NONE),
+            vec![SettingsAction::SetShortcut(
+                Command::Record,
+                Some(KeyCombo::plain(egui::Key::F9))
+            )]
+        );
     }
 
     #[test]

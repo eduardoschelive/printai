@@ -36,7 +36,7 @@ impl SettingsWindow {
                 p.y + (s.height as i32 - physical.height) / 2,
             ));
         }
-        let gl = GlWindow::new(event_loop, attributes, font, true)?;
+        let gl = GlWindow::new(event_loop, attributes, font, true, false)?;
         Ok(Self {
             gl,
             state: SettingsState::default(),

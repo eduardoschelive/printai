@@ -18,11 +18,13 @@ pub enum Command {
     Mode(CaptureMode),
     /// Take the picked drawing away.
     Delete,
+    /// Start, pause or resume a recording.
+    Record,
 }
 
 impl Command {
     /// Every command, in the order the settings list them.
-    pub const ALL: [Command; 17] = [
+    pub const ALL: [Command; 18] = [
         Self::Tool(Tool::Move),
         Self::Tool(Tool::Rect),
         Self::Tool(Tool::Ellipse),
@@ -40,6 +42,7 @@ impl Command {
         Self::Mode(CaptureMode::Area),
         Self::Mode(CaptureMode::Screen),
         Self::Mode(CaptureMode::AllScreens),
+        Self::Record,
     ];
 
     pub fn name(self) -> &'static str {
@@ -48,6 +51,7 @@ impl Command {
             Self::Undo => "Undo",
             Self::Redo => "Redo",
             Self::Delete => "Delete drawing",
+            Self::Record => "Record",
             Self::Copy => "Copy",
             Self::Save => "Save",
             Self::SaveAs => "Save as",
@@ -64,6 +68,7 @@ impl Command {
             Self::Undo => "undo",
             Self::Redo => "redo",
             Self::Delete => "delete",
+            Self::Record => "record",
             Self::Copy => "copy",
             Self::Save => "save",
             Self::SaveAs => "save_as",
@@ -84,6 +89,7 @@ impl Command {
             Self::Undo => KeyCombo::ctrl(Key::Z),
             Self::Redo => KeyCombo::ctrl(Key::Y),
             Self::Delete => KeyCombo::plain(Key::Delete),
+            Self::Record => KeyCombo::ctrl(Key::R),
             Self::Copy => KeyCombo::ctrl(Key::C),
             Self::Save => KeyCombo::ctrl(Key::S),
             Self::SaveAs => KeyCombo {
@@ -323,6 +329,14 @@ mod tests {
     }
 
     #[test]
+    fn record_defaults_to_ctrl_r() {
+        let keys = Keymap::default();
+        let ctrl_r = KeyCombo::ctrl(Key::R);
+        assert_eq!(keys.combo(Command::Record), Some(ctrl_r));
+        assert_eq!(keys.command(ctrl_r), Some(Command::Record));
+    }
+
+    #[test]
     fn labels_read_back() {
         for command in Command::ALL {
             let combo = command.default_combo();
@@ -342,7 +356,7 @@ mod tests {
             keys.pressed(&[press(Key::R, Modifiers::NONE)]),
             [Command::Tool(Tool::Rect)]
         );
-        assert_eq!(keys.pressed(&[press(Key::R, ctrl)]), []);
+        assert_eq!(keys.pressed(&[press(Key::E, ctrl)]), []);
         assert_eq!(keys.pressed(&[press(Key::Z, ctrl)]), [Command::Undo]);
         // Ctrl+C arrives as a copy event.
         assert_eq!(keys.pressed(&[Event::Copy]), [Command::Copy]);

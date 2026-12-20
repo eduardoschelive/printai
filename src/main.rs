@@ -4,6 +4,7 @@ mod app;
 mod config;
 mod logging;
 mod platform;
+mod recording;
 
 use app::{App, AppEvent};
 use std::sync::Mutex;

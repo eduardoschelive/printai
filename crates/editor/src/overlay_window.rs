@@ -43,6 +43,8 @@ pub struct OverlayWindow {
     capture: Option<Capture>,
     state: OverlayState,
     visible: bool,
+    /// Clicks currently go through to the window below.
+    click_through: std::cell::Cell<bool>,
 }
 
 impl OverlayWindow {
@@ -66,7 +68,7 @@ impl OverlayWindow {
         // Don't wait for vsync: with one window per monitor, each swap would
         // wait for the others and halve the animation frame rate. The
         // overlays are ordinary composed windows, so there is no tearing.
-        let gl = GlWindow::new(event_loop, attributes, font, false)?;
+        let gl = GlWindow::new(event_loop, attributes, font, false, true)?;
         Ok(Self {
             gl,
             monitor_position,
@@ -74,6 +76,7 @@ impl OverlayWindow {
             capture: None,
             state: OverlayState::default(),
             visible: false,
+            click_through: std::cell::Cell::new(false),
         })
     }
 
@@ -109,6 +112,54 @@ impl OverlayWindow {
         self.visible = true;
         self.redraw(desk, index, now);
         self.gl.window().set_visible(true);
+    }
+
+    /// Lets clicks through to the window below (`true`), or takes them
+    /// again. Only touches the window when that changes.
+    pub fn set_click_through(&self, on: bool) {
+        if self.click_through.get() == on {
+            return;
+        }
+        match self.gl.window().set_cursor_hittest(!on) {
+            Ok(()) => self.click_through.set(on),
+            Err(e) => log::warn!("letting clicks through the overlay: {e}"),
+        }
+    }
+
+    /// The editing bar and its open popover as last drawn, in global
+    /// desktop pixels.
+    pub fn bar_rect_global(&self) -> Option<egui::Rect> {
+        let scale = self.gl.window().scale_factor() as f32;
+        let origin = egui::pos2(
+            self.monitor_position.x as f32,
+            self.monitor_position.y as f32,
+        );
+        self.state.bar_rect().map(|r| {
+            egui::Rect::from_min_max(
+                origin + r.min.to_vec2() * scale,
+                origin + r.max.to_vec2() * scale,
+            )
+        })
+    }
+
+    /// Whether a click at `cursor` (global pixels) should go to the app
+    /// below (see `overlay_ui::click_through`).
+    pub fn clicks_through_at(&self, desk: &Desktop, cursor: (i32, i32)) -> bool {
+        let p = egui::pos2(cursor.0 as f32, cursor.1 as f32);
+        crate::overlay_ui::click_through(desk, self.bar_rect_global(), p)
+    }
+
+    /// Shows `text` over the bar for a few seconds.
+    pub fn notify(&mut self, text: &'static str) {
+        self.state.notify(text);
+        self.gl.window().request_redraw();
+    }
+
+    /// Shows only `toast` and ignores input (a recording is being saved)
+    /// until `close`.
+    pub fn hold(&mut self, toast: &'static str) {
+        self.state.hold(toast);
+        self.gl.window().request_redraw();
     }
 
     /// Asks for a frame, e.g. because the shared selection changed.
@@ -156,6 +207,7 @@ impl OverlayWindow {
 
     /// Hides the window and frees the capture textures.
     pub fn hide(&mut self) {
+        self.set_click_through(false);
         self.gl.window().set_visible(false);
         self.visible = false;
         self.capture = None;

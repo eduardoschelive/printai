@@ -33,6 +33,13 @@ const TEXT: Color32 = Color32::from_rgb(236, 233, 245);
 const TEXT_MUTED: Color32 = Color32::from_rgb(200, 195, 215);
 const CONFIRM: Color32 = Color32::from_rgb(74, 222, 128);
 const CANCEL: Color32 = Color32::from_rgb(248, 113, 113);
+const RECORD: Color32 = Color32::from_rgb(239, 68, 68);
+/// How long the Record button takes to pulse once, in seconds.
+const RECORD_PULSE: f64 = 1.2;
+/// How long Esc waits for its second press while recording, in seconds.
+const DISCARD_WAIT: f64 = 3.0;
+const DISCARD_NOTICE: &str = "Press again to discard";
+const RECORDING_HINT: &str = "Record to pause  ·  Save or Copy when paused  ·  Esc to discard";
 
 // Layout, in points.
 const BUTTON: f32 = 32.0;
@@ -112,6 +119,8 @@ pub enum OverlayOutcome {
     Cancelled,
     /// The user picked another mode (already applied to the desktop).
     ModeChanged(CaptureMode),
+    /// The Record button or key: start, pause or resume a recording.
+    Record,
 }
 
 /// What one overlay frame shows.
@@ -304,9 +313,34 @@ pub struct OverlayState {
     /// The text being typed on this monitor (from the last frame): a press
     /// on it places the caret instead of reaching the desktop.
     text_rect: Option<Rect>,
+    /// A short message over the bar, and when it appeared.
+    notice: Option<(&'static str, f64)>,
+    /// Only this message shows, and input is ignored (a recording is being
+    /// saved), until the overlay closes.
+    hold: Option<&'static str>,
+    /// The bar and its open popover as last painted, in window points.
+    bar_rect: Option<Rect>,
 }
 
 impl OverlayState {
+    /// Shows only `toast` and ignores input until the overlay closes.
+    pub fn hold(&mut self, toast: &'static str) {
+        self.hold = Some(toast);
+        self.popover = None;
+        self.editor = None;
+    }
+
+    /// Shows `text` over the bar for a few seconds.
+    pub fn notify(&mut self, text: &'static str) {
+        // Timed from its first frame.
+        self.notice = Some((text, f64::NAN));
+    }
+
+    /// The bar (with its open popover) as last painted, in window points.
+    pub fn bar_rect(&self) -> Option<Rect> {
+        self.bar_rect
+    }
+
     /// Starts the close animation; input is ignored from now on.
     pub fn begin_close(&mut self, flash: bool) {
         self.begin_close_with(flash, None);
@@ -394,12 +428,12 @@ pub fn overlay_ui(
     now: f64,
 ) -> Option<OverlayOutcome> {
     let map = Mapping::new(ui.ctx().content_rect(), view);
-    let input = if state.is_closing() {
+    let input = if state.is_closing() || state.hold.is_some() {
         Input::default()
     } else {
         read_input(ui.ctx(), desk.keymap())
     };
-    let outcome = handle_input(state, desk, &input, map, view);
+    let outcome = handle_input(state, desk, &input, map, view, now);
     if paint(ui, state, desk, &input, map, view, now) {
         ui.ctx().request_repaint();
     }
@@ -599,6 +633,7 @@ struct Input {
     undo: bool,
     redo: bool,
     delete: bool,
+    record: bool,
     action: Option<Action>,
     right_click: bool,
     double_click: bool,
@@ -642,6 +677,7 @@ fn read_input(ctx: &egui::Context, keys: &Keymap) -> Input {
             undo: commands.contains(&Command::Undo),
             redo: commands.contains(&Command::Redo),
             delete: commands.contains(&Command::Delete),
+            record: commands.contains(&Command::Record),
             action,
             right_click: i.pointer.button_pressed(PointerButton::Secondary),
             double_click: i.pointer.button_double_clicked(PointerButton::Primary),
@@ -684,6 +720,7 @@ fn handle_input(
     input: &Input,
     map: Mapping,
     view: &OverlayView,
+    now: f64,
 ) -> Option<OverlayOutcome> {
     desk.set_constrain(input.shift);
     if input.escape && state.editor.take().is_some() {
@@ -714,10 +751,14 @@ fn handle_input(
         *input
     };
     if input.escape || input.right_click {
-        desk.clear();
-        return Some(OverlayOutcome::Cancelled);
+        return cancel(state, desk, now);
     }
-    if let Some(mode) = input.mode_key {
+    if input.record {
+        return record(desk);
+    }
+    if let Some(mode) = input.mode_key
+        && desk.recording().is_none()
+    {
         desk.set_mode(mode);
         return Some(OverlayOutcome::ModeChanged(mode));
     }
@@ -739,6 +780,7 @@ fn handle_input(
         desk.delete_picked();
     }
     if let Some(action) = input.action
+        && can_finish(desk)
         && let Some(outcome) = finish(desk, action)
     {
         return Some(outcome);
@@ -878,7 +920,9 @@ fn handle_input(
             }
         }
         Some(Pressed::Mode(mode)) => {
-            if input.pos.and_then(|p| mode_bar_hit(map.screen, p)) == Some(mode) {
+            if desk.recording().is_none()
+                && input.pos.and_then(|p| mode_bar_hit(map.screen, p)) == Some(mode)
+            {
                 desk.set_mode(mode);
                 return Some(OverlayOutcome::ModeChanged(mode));
             }
@@ -886,7 +930,7 @@ fn handle_input(
         Some(Pressed::Bar(button)) => {
             let hit = bar.as_ref().zip(input.pos).and_then(|(b, p)| b.hit(p));
             if hit == Some(button) {
-                return press_bar_button(state, desk, button);
+                return press_bar_button(state, desk, button, now);
             }
         }
         None => {
@@ -917,10 +961,48 @@ fn toggle(state: &mut OverlayState, kind: Popover) {
     state.editor = None;
 }
 
+/// Whether Save and Copy work now: not while a recording runs (only paused).
+fn can_finish(desk: &Desktop) -> bool {
+    desk.recording().is_none_or(|r| r.paused)
+}
+
+/// The Record button or key: only for a selection on one monitor.
+fn record(desk: &Desktop) -> Option<OverlayOutcome> {
+    desk.recordable_monitor().map(|_| OverlayOutcome::Record)
+}
+
+/// Esc, right click or Cancel. A recording is only discarded by a second
+/// press within `DISCARD_WAIT`; the first one says so.
+fn cancel(state: &mut OverlayState, desk: &mut Desktop, now: f64) -> Option<OverlayOutcome> {
+    if desk.recording().is_some() {
+        let armed = state
+            .notice
+            .is_some_and(|(text, at)| text == DISCARD_NOTICE && now - at < DISCARD_WAIT);
+        if !armed {
+            state.notice = Some((DISCARD_NOTICE, now));
+            return None;
+        }
+        state.notice = None;
+    }
+    desk.clear();
+    Some(OverlayOutcome::Cancelled)
+}
+
+/// Whether a click at `p` (global pixels) should go to the app under the
+/// overlay: while recording with the move tool, inside the selection, and
+/// not on `bar` (the bar and its popover, global pixels).
+pub fn click_through(desk: &Desktop, bar: Option<Rect>, p: Pos2) -> bool {
+    desk.recording().is_some()
+        && desk.tool() == Tool::Move
+        && desk.selection().is_some_and(|sel| sel.contains(p))
+        && !bar.is_some_and(|b| b.contains(p))
+}
+
 fn press_bar_button(
     state: &mut OverlayState,
     desk: &mut Desktop,
     button: BarButton,
+    now: f64,
 ) -> Option<OverlayOutcome> {
     match button {
         BarButton::Tool(tool) => {
@@ -931,12 +1013,11 @@ fn press_bar_button(
         BarButton::Width => toggle(state, Popover::Width),
         BarButton::Undo => desk.undo(),
         BarButton::Redo => desk.redo(),
-        BarButton::Cancel => {
-            desk.clear();
-            return Some(OverlayOutcome::Cancelled);
-        }
-        BarButton::Save => return finish(desk, Action::Save),
-        BarButton::Copy => return finish(desk, Action::Copy),
+        BarButton::Record => return record(desk),
+        BarButton::Cancel => return cancel(state, desk, now),
+        BarButton::Save if can_finish(desk) => return finish(desk, Action::Save),
+        BarButton::Copy if can_finish(desk) => return finish(desk, Action::Copy),
+        BarButton::Save | BarButton::Copy => {}
     }
     None
 }
@@ -956,6 +1037,20 @@ fn paint(
     let screen = map.screen;
     let mode = desk.mode();
     let mut animating = false;
+
+    // Saving a recording: nothing but the message, until the overlay closes.
+    if let Some(text) = state.hold
+        && !state.is_closing()
+    {
+        if desk.toolbar_monitor() == Some(view.monitor) {
+            paint_toast(painter, screen, view, text, 1.0, false);
+        }
+        return false;
+    }
+    let recording = desk.recording().copied();
+    let recording_here = recording.is_some_and(|r| r.monitor == view.monitor);
+    // The Record button pulses while recording.
+    animating |= recording.is_some_and(|r| !r.paused);
 
     // Opening / closing envelope. A toast holds the overlay before it fades.
     let opened_at = *state.opened_at.get_or_insert(now);
@@ -983,9 +1078,13 @@ fn paint(
         animating |= !closing.finished;
     }
 
-    // The frozen capture: identical to the screen, so it never fades.
-    let view_uv = Rect::from_min_max(pos2(0.0, 0.0), view_uv_max(view).to_pos2());
-    painter.image(view.capture.id(), screen, view_uv, Color32::WHITE);
+    // The frozen capture: identical to the screen, so it never fades. While
+    // recording this monitor the window stays clear and the live screen
+    // shows through.
+    if !recording_here {
+        let view_uv = Rect::from_min_max(pos2(0.0, 0.0), view_uv_max(view).to_pos2());
+        painter.image(view.capture.id(), screen, view_uv, Color32::WHITE);
+    }
 
     // The shared highlight, mapped onto this monitor.
     let highlight = desk.highlight(now).map(|r| map.rect_to_local(r));
@@ -1002,14 +1101,14 @@ fn paint(
             if let Some(rect) = highlight
                 && hole.is_positive()
             {
-                paint_area_frame(painter, rect, fade);
+                paint_area_frame(painter, rect, fade, recording.is_some());
             }
         }
         CaptureMode::Screen | CaptureMode::AllScreens => {
             // Each monitor cross-fades between dimmed and lit, frame included.
             let lit = desk.lit(view.monitor, now);
             paint_dim(painter, screen, Rect::NOTHING, fade * (1.0 - lit));
-            paint_frame(painter, screen, fade * lit);
+            paint_frame(painter, screen, fade * lit, recording.is_some());
         }
     }
 
@@ -1125,7 +1224,16 @@ fn paint(
         let controls_here = desk.controls_monitor() == view.monitor;
         let avoid = controls_here.then(|| mode_bar_area(screen));
         let local = map.rect_to_local(rect);
-        paint_size_label(painter, screen, view, local, size, avoid, fade);
+        // While recording it tells the time instead.
+        let (text, color) = match recording {
+            Some(r) => {
+                let secs = r.elapsed.as_secs();
+                let mark = if r.paused { "❚❚" } else { "●" };
+                (format!("{mark} {}:{:02}", secs / 60, secs % 60), RECORD)
+            }
+            None => (format!("{} × {}", size.w, size.h), TEXT),
+        };
+        paint_size_label(painter, screen, view, local, (&text, color), avoid, fade);
     }
     // The magnifier, while an area is being picked.
     let picking = !desk.has_selection() || (desk.is_dragging() && !desk.is_moving());
@@ -1144,6 +1252,10 @@ fn paint(
     // What the pointer is over.
     let bar = bar_here(desk, map, view);
     let popover = popover_here(state, desk, map, view);
+    state.bar_rect = bar.as_ref().map(|b| match &popover {
+        Some((_, layout)) => b.panel.union(layout.panel),
+        None => b.panel,
+    });
     let over_popover = popover
         .as_ref()
         .zip(input.hover)
@@ -1229,6 +1341,7 @@ fn paint(
         animating |= tool_pill.is_animating(now);
         let bar_view = BarView {
             desk,
+            now,
             hovered: hovered_button,
             tool_pill: tool_pill.value(now),
             pop,
@@ -1344,7 +1457,11 @@ fn paint(
                         view,
                         bar,
                         rect,
-                        &tooltip(button, desk.enter_action(), desk.keymap()),
+                        &if button == BarButton::Record && desk.recordable_monitor().is_none() {
+                            "Recording works on one screen".to_owned()
+                        } else {
+                            tooltip(button, desk.enter_action(), desk.keymap())
+                        },
                         appear * fade,
                     );
                 }
@@ -1356,7 +1473,11 @@ fn paint(
 
     // Hint fades in whenever its text changes.
     if controls_here && desk.show_hints() && !desk.is_busy() {
-        let text = hint(mode, desk.has_selection(), desk.enter_action());
+        let text = if recording.is_some() {
+            RECORDING_HINT
+        } else {
+            hint(mode, desk.has_selection(), desk.enter_action())
+        };
         let since = match state.hint {
             Some((current, since)) if current == text => since,
             _ => {
@@ -1370,7 +1491,24 @@ fn paint(
     }
 
     if let Some((text, alpha)) = toast {
-        paint_toast(painter, screen, view, text, alpha);
+        paint_toast(painter, screen, view, text, alpha, true);
+    } else if let Some((text, at)) = state.notice.as_mut().map(|(text, at)| {
+        if at.is_nan() {
+            *at = now;
+        }
+        (*text, *at)
+    }) && desk.toolbar_monitor() == Some(view.monitor)
+    {
+        // A notice (like "press again to discard") fades in, then away.
+        let age = now - at;
+        if age < DISCARD_WAIT {
+            let alpha =
+                progress(at, now, POP_TIME) * (1.0 - progress(at + DISCARD_WAIT - 0.3, now, 0.3));
+            paint_toast(painter, screen, view, text, alpha * fade, false);
+            animating = true;
+        } else {
+            state.notice = None;
+        }
     }
 
     animating
@@ -1378,28 +1516,31 @@ fn paint(
 
 /// The Area selection's frame, in printaí's look: a thin purple line and the
 /// app icon's rounded corner brackets in white over a purple glow.
-fn paint_area_frame(painter: &Painter, rect: Rect, fade: f32) {
+/// In red while `recording`.
+fn paint_area_frame(painter: &Painter, rect: Rect, fade: f32, recording: bool) {
     if fade <= 0.0 {
         return;
     }
+    let (line, glow, mark) = if recording {
+        (RECORD, RECORD, RECORD)
+    } else {
+        (ACCENT_LIGHT, ACCENT, Color32::WHITE)
+    };
     painter.rect_stroke(
         rect,
         0.0,
-        Stroke::new(1.0, ACCENT_LIGHT.gamma_multiply(0.85 * fade)),
+        Stroke::new(1.0, line.gamma_multiply(0.85 * fade)),
         StrokeKind::Outside,
     );
     let brackets = corner_brackets(rect.expand(1.5));
     for bracket in &brackets {
         painter.line(
             bracket.clone(),
-            Stroke::new(7.0, ACCENT.gamma_multiply(0.35 * fade)),
+            Stroke::new(7.0, glow.gamma_multiply(0.35 * fade)),
         );
     }
     for bracket in brackets {
-        painter.line(
-            bracket,
-            Stroke::new(3.0, Color32::WHITE.gamma_multiply(fade)),
-        );
+        painter.line(bracket, Stroke::new(3.0, mark.gamma_multiply(fade)));
     }
 }
 
@@ -1450,19 +1591,25 @@ fn size_label_rect(sel: Rect, size: Vec2, screen: Rect, avoid: Option<Rect>) -> 
 
 /// The Screen / All screens frame: a rounded purple border with a soft glow
 /// fading inwards (the frame hugs the monitor's edge, so it can't glow out).
-fn paint_frame(painter: &Painter, rect: Rect, alpha: f32) {
+/// In red while `recording`.
+fn paint_frame(painter: &Painter, rect: Rect, alpha: f32, recording: bool) {
     if alpha <= 0.0 {
         return;
     }
+    let (glow_color, line) = if recording {
+        (RECORD, RECORD)
+    } else {
+        (ACCENT, ACCENT_LIGHT)
+    };
     const GLOW: [(f32, f32); 4] = [(3.0, 0.22), (6.0, 0.12), (10.0, 0.06), (15.0, 0.03)];
     for (inset, strength) in GLOW {
         let r = rect.shrink(inset);
         if r.is_positive() {
-            let stroke = Stroke::new(4.0, ACCENT.gamma_multiply(strength * alpha));
+            let stroke = Stroke::new(4.0, glow_color.gamma_multiply(strength * alpha));
             painter.rect_stroke(r, FRAME_RADIUS, stroke, StrokeKind::Middle);
         }
     }
-    let stroke = Stroke::new(2.5, ACCENT_LIGHT.gamma_multiply(alpha));
+    let stroke = Stroke::new(2.5, line.gamma_multiply(alpha));
     painter.rect_stroke(rect, FRAME_RADIUS, stroke, StrokeKind::Inside);
 }
 
@@ -1574,7 +1721,7 @@ fn paint_size_label(
     screen: Rect,
     view: &OverlayView,
     rect: Rect,
-    size: DeskRect,
+    (text, color): (&str, Color32),
     avoid: Option<Rect>,
     fade: f32,
 ) {
@@ -1582,13 +1729,13 @@ fn paint_size_label(
         return;
     }
     let galley = painter.layout_no_wrap(
-        format!("{} × {}", size.w, size.h),
+        text.to_owned(),
         FontId::proportional(12.0),
-        TEXT.gamma_multiply(fade),
+        color.gamma_multiply(fade),
     );
     let label = size_label_rect(rect, galley.size() + vec2(16.0, 8.0), screen, avoid);
     glass(painter, screen, view, label, BUTTON_RADIUS, fade);
-    painter.galley(label.center() - galley.size() / 2.0, galley, TEXT);
+    painter.galley(label.center() - galley.size() / 2.0, galley, color);
 }
 
 /// How to edit the drawing outlined by `area`: a glass pill under it, or
@@ -1901,6 +2048,7 @@ fn paint_annotation(
 /// What the editing bar shows besides its layout.
 struct BarView<'a> {
     desk: &'a Desktop,
+    now: f64,
     hovered: Option<BarButton>,
     /// Where the active-tool pill is (animating between tools).
     tool_pill: Rect,
@@ -1958,7 +2106,19 @@ fn paint_edit_bar(
             HOVER_TIME,
         );
         let fill = lerp_color(ACCENT, ACCENT_LIGHT, copy_hover);
-        painter.rect_filled(copy, BUTTON_RADIUS, fill.gamma_multiply(alpha));
+        let dim = if can_finish(bv.desk) { 1.0 } else { 0.35 };
+        painter.rect_filled(copy, BUTTON_RADIUS, fill.gamma_multiply(alpha * dim));
+    }
+    // Record: red while recording, pulsing until paused.
+    if let (Some(rec), Some(button)) = (bv.desk.recording(), bar.rect(BarButton::Record).map(grow))
+    {
+        let pulse = if rec.paused {
+            1.0
+        } else {
+            let t = (bv.now % RECORD_PULSE) / RECORD_PULSE * std::f64::consts::TAU;
+            0.55 + 0.45 * (0.5 + 0.5 * t.cos()) as f32
+        };
+        painter.rect_filled(button, BUTTON_RADIUS, RECORD.gamma_multiply(alpha * pulse));
     }
 
     let annotations = bv.desk.annotations();
@@ -1977,13 +2137,33 @@ fn paint_edit_bar(
         let enabled = match button {
             BarButton::Undo => annotations.can_undo(),
             BarButton::Redo => annotations.can_redo(),
+            BarButton::Save | BarButton::Copy => can_finish(bv.desk),
+            BarButton::Record => bv.desk.recordable_monitor().is_some(),
             _ => true,
         };
-        let active = *button == BarButton::Tool(bv.desk.tool()) || *button == BarButton::Copy;
-        let color = if active { Color32::WHITE } else { TEXT };
+        let recording = bv.desk.recording();
+        let active = *button == BarButton::Tool(bv.desk.tool())
+            || *button == BarButton::Copy
+            || (*button == BarButton::Record && recording.is_some());
+        let color = match button {
+            BarButton::Record if recording.is_none() => RECORD,
+            _ if active => Color32::WHITE,
+            _ => TEXT,
+        };
         let color = color.gamma_multiply(alpha * if enabled { 1.0 } else { 0.35 });
         let icon = Rect::from_center_size(rect.center(), vec2(ICON, ICON) * scale);
-        paint_bar_icon(painter, *button, icon, color, bv.desk.style(), alpha);
+        if *button == BarButton::Record && recording.is_some_and(|r| r.paused) {
+            // Paused: two bars.
+            for dx in [-2.5, 2.5] {
+                let bar = Rect::from_center_size(
+                    icon.center() + vec2(dx * scale, 0.0),
+                    vec2(2.6, 10.0) * scale,
+                );
+                painter.rect_filled(bar, 1.0, color);
+            }
+        } else {
+            paint_bar_icon(painter, *button, icon, color, bv.desk.style(), alpha);
+        }
     }
 }
 
@@ -2094,6 +2274,9 @@ pub(crate) fn paint_bar_icon(
                 .collect();
             painter.add(Shape::line(points, stroke));
             head(center + vec2(-5.0 * flip, 3.2) * s, vec2(0.0, 1.0));
+        }
+        BarButton::Record => {
+            painter.circle_filled(c, 5.0 * s, color);
         }
         BarButton::Cancel => {
             let stroke = Stroke::new(2.0, CANCEL.gamma_multiply(alpha));
@@ -2290,7 +2473,16 @@ fn paint_tooltip(
 }
 
 /// A confirmation like "Saved" shown while the overlay closes.
-fn paint_toast(painter: &Painter, screen: Rect, view: &OverlayView, text: &str, alpha: f32) {
+/// A message in a glass pill near the bottom of the screen, after a check
+/// mark when `check` (something was done).
+fn paint_toast(
+    painter: &Painter,
+    screen: Rect,
+    view: &OverlayView,
+    text: &str,
+    alpha: f32,
+    check: bool,
+) {
     if alpha <= 0.0 {
         return;
     }
@@ -2299,7 +2491,7 @@ fn paint_toast(painter: &Painter, screen: Rect, view: &OverlayView, text: &str, 
         FontId::proportional(14.0),
         TEXT.gamma_multiply(alpha),
     );
-    let size = galley.size() + vec2(52.0, 18.0);
+    let size = galley.size() + vec2(if check { 52.0 } else { 36.0 }, 18.0);
     let center = pos2(
         screen.center().x,
         screen.max.y - 120.0 + 8.0 * (1.0 - alpha),
@@ -2313,12 +2505,17 @@ fn paint_toast(painter: &Painter, screen: Rect, view: &OverlayView, text: &str, 
         CornerRadius::same(255).nw,
         alpha,
     );
-    let check = pill.left_center() + vec2(20.0, 0.0);
-    let stroke = Stroke::new(2.0, CONFIRM.gamma_multiply(alpha));
-    painter.line_segment([check + vec2(-5.0, 0.0), check + vec2(-1.5, 3.5)], stroke);
-    painter.line_segment([check + vec2(-1.5, 3.5), check + vec2(5.0, -3.5)], stroke);
+    let text_left = if check {
+        let mark = pill.left_center() + vec2(20.0, 0.0);
+        let stroke = Stroke::new(2.0, CONFIRM.gamma_multiply(alpha));
+        painter.line_segment([mark + vec2(-5.0, 0.0), mark + vec2(-1.5, 3.5)], stroke);
+        painter.line_segment([mark + vec2(-1.5, 3.5), mark + vec2(5.0, -3.5)], stroke);
+        mark.x + 12.0
+    } else {
+        pill.left() + 18.0
+    };
     painter.galley(
-        pos2(check.x + 12.0, pill.center().y - galley.size().y / 2.0),
+        pos2(text_left, pill.center().y - galley.size().y / 2.0),
         galley,
         TEXT.gamma_multiply(alpha),
     );
@@ -2364,6 +2561,7 @@ fn paint_hint(
 mod tests {
     use super::*;
     use crate::annotation::{PALETTE, Palette};
+    use crate::desktop::Recording;
     use crate::edit_bar::Toolbar;
     use egui::{Event, Key, Modifiers, PointerButton, RawInput, Rect, pos2, vec2};
 
@@ -2373,6 +2571,9 @@ mod tests {
     struct Harness {
         ctx: egui::Context,
         texture: egui::TextureHandle,
+        blurred: egui::TextureHandle,
+        /// The textures painted in the last frame.
+        textures: Vec<egui::TextureId>,
         state: OverlayState,
         desk: Desktop,
         monitor: usize,
@@ -2402,9 +2603,16 @@ mod tests {
                 egui::ColorImage::filled([2, 2], egui::Color32::GRAY),
                 egui::TextureOptions::NEAREST,
             );
+            let blurred = ctx.load_texture(
+                "blurred",
+                egui::ColorImage::filled([2, 2], egui::Color32::DARK_GRAY),
+                egui::TextureOptions::LINEAR,
+            );
             Self {
                 ctx,
                 texture,
+                blurred,
+                textures: Vec::new(),
                 state: OverlayState::default(),
                 desk: Desktop::new(monitors(), mode, None),
                 monitor,
@@ -2443,7 +2651,7 @@ mod tests {
             let origin = monitors()[self.monitor].min;
             let view = OverlayView {
                 capture: &self.texture,
-                blurred: &self.texture,
+                blurred: &self.blurred,
                 image_size: [1200, 800],
                 view_px: [1200, 800],
                 monitor: self.monitor,
@@ -2462,6 +2670,15 @@ mod tests {
                 .iter()
                 .filter_map(|clipped| match &clipped.shape {
                     egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect();
+            self.textures = output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Rect(rect) => rect.brush.as_ref().map(|b| b.fill_texture_id),
+                    egui::Shape::Mesh(mesh) => Some(mesh.texture_id),
                     _ => None,
                 })
                 .collect();
@@ -2859,6 +3076,106 @@ mod tests {
             h.frame(vec![key(Key::F2)]),
             Some(OverlayOutcome::Finish(SELECTED, Action::Save))
         );
+    }
+
+    fn record(h: &mut Harness, paused: bool, secs: u64) {
+        h.desk.set_recording(Some(Recording {
+            monitor: 0,
+            paused,
+            elapsed: std::time::Duration::from_secs(secs),
+        }));
+    }
+
+    #[test]
+    fn record_reports_and_the_bar_shows_red() {
+        let mut h = Harness::new();
+        select(&mut h);
+        let r = bar_button(BarButton::Record);
+        assert_eq!(h.frame(click(r.x, r.y)), Some(OverlayOutcome::Record));
+        record(&mut h, false, 3);
+        h.frame(vec![]);
+        assert!(h.texts.iter().any(|t| t == "● 0:03"), "{:?}", h.texts);
+        record(&mut h, true, 65);
+        h.frame(vec![]);
+        assert!(h.texts.iter().any(|t| t == "❚❚ 1:05"), "{:?}", h.texts);
+    }
+
+    #[test]
+    fn save_and_copy_wait_for_pause() {
+        let mut h = Harness::new();
+        select(&mut h);
+        record(&mut h, false, 1);
+        let c = bar_button(BarButton::Copy);
+        assert_eq!(h.frame(click(c.x, c.y)), None);
+        assert_eq!(h.frame(vec![key(Key::Enter)]), None);
+        record(&mut h, true, 1);
+        assert_eq!(
+            h.frame(click(c.x, c.y)),
+            Some(OverlayOutcome::Finish(SELECTED, Action::Copy))
+        );
+    }
+
+    #[test]
+    fn escape_discards_a_recording_on_the_second_press() {
+        let mut h = Harness::new();
+        select(&mut h);
+        record(&mut h, false, 1);
+        assert_eq!(h.frame(vec![key(Key::Escape)]), None);
+        h.frame(vec![]);
+        assert!(h.texts.iter().any(|t| t == "Press again to discard"));
+        assert_eq!(
+            h.frame(vec![key(Key::Escape)]),
+            Some(OverlayOutcome::Cancelled)
+        );
+    }
+
+    #[test]
+    fn the_mode_bar_is_inert_while_recording() {
+        let mut h = Harness::new();
+        select(&mut h);
+        record(&mut h, false, 1);
+        let screen_mode = mode_bar(screen())[1].1.center();
+        assert_eq!(h.frame(click(screen_mode.x, screen_mode.y)), None);
+        assert_eq!(h.frame(vec![key(Key::Num2)]), None);
+        assert_eq!(h.desk.mode(), CaptureMode::Area);
+    }
+
+    #[test]
+    fn clicks_pass_through_only_inside_the_area_with_move() {
+        let mut h = Harness::new();
+        select(&mut h);
+        let inside = pos2(60.0, 150.0);
+        assert!(!click_through(&h.desk, None, inside), "not recording");
+        record(&mut h, false, 1);
+        assert!(click_through(&h.desk, None, inside));
+        assert!(!click_through(&h.desk, None, pos2(500.0, 500.0)), "outside");
+        let bar = Rect::from_center_size(inside, vec2(40.0, 40.0));
+        assert!(!click_through(&h.desk, Some(bar), inside), "over the bar");
+        h.desk.set_tool(Tool::Rect);
+        assert!(!click_through(&h.desk, None, inside), "drawing");
+    }
+
+    #[test]
+    fn the_selection_stays_put_while_recording() {
+        let mut h = Harness::new();
+        select(&mut h);
+        record(&mut h, false, 1);
+        // A drag on the dimmed part with the move tool would start a new
+        // selection; while recording it must not.
+        drag(&mut h, (200., 200.), (300., 300.));
+        assert_eq!(h.desk.confirm(), Some(SELECTED));
+    }
+
+    #[test]
+    fn the_recorded_monitor_shows_no_frozen_capture() {
+        let mut h = Harness::new();
+        select(&mut h);
+        h.frame(vec![]);
+        let capture = h.texture.id();
+        assert!(h.textures.contains(&capture));
+        record(&mut h, false, 1);
+        h.frame(vec![]);
+        assert!(!h.textures.contains(&capture));
     }
 
     #[test]

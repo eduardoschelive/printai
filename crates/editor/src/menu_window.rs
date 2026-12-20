@@ -33,7 +33,7 @@ impl MenuWindow {
             .with_window_level(WindowLevel::AlwaysOnTop)
             .with_inner_size(LogicalSize::new(f64::from(size.x), f64::from(size.y)))
             .with_visible(false);
-        let gl = GlWindow::new(event_loop, attributes, font, true)?;
+        let gl = GlWindow::new(event_loop, attributes, font, true, false)?;
         Ok(Self {
             gl,
             state: MenuState::default(),

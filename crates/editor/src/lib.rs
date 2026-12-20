@@ -17,6 +17,7 @@ pub mod options;
 pub mod overlay_ui;
 pub mod overlay_window;
 pub mod picker;
+pub mod recording;
 pub mod render;
 pub mod session;
 pub mod settings_ui;

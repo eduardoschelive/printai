@@ -70,6 +70,43 @@ impl ImageFormat {
     }
 }
 
+/// What a finished recording becomes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RecordFormat {
+    /// GIF when short, MP4 when long (see `GIF_LIMITS`).
+    #[default]
+    Auto,
+    Gif,
+    Mp4,
+}
+
+impl RecordFormat {
+    pub const ALL: [RecordFormat; 3] = [Self::Auto, Self::Gif, Self::Mp4];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Gif => "GIF",
+            Self::Mp4 => "MP4",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Gif => "gif",
+            Self::Mp4 => "mp4",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|f| f.key() == key)
+    }
+}
+
+/// The longest recordings, in seconds, that Auto keeps as GIF.
+pub const GIF_LIMITS: [u32; 4] = [5, 10, 15, 30];
+
 /// The waits offered before a capture started from the tray, in seconds.
 pub const TRAY_DELAYS: [u32; 4] = [0, 3, 5, 10];
 

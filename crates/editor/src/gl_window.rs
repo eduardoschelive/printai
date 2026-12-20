@@ -2,7 +2,7 @@
 //! overlays and the settings window are drawn in.
 
 use egui_glow::EguiGlow;
-use glutin::config::ConfigTemplateBuilder;
+use glutin::config::{ConfigTemplateBuilder, GlConfig};
 use glutin::context::{
     ContextApi, ContextAttributesBuilder, NotCurrentGlContext, PossiblyCurrentContext,
     PossiblyCurrentGlContext,
@@ -23,6 +23,9 @@ use winit::window::{Window, WindowAttributes};
 pub struct GlWindow {
     // Field order is drop order: egui and GL objects go before the window.
     egui: EguiGlow,
+    /// Each frame starts fully transparent (the window can be seen through
+    /// where nothing is painted).
+    transparent: bool,
     gl_surface: Surface<WindowSurface>,
     gl_context: PossiblyCurrentContext,
     window: Window,
@@ -33,16 +36,19 @@ impl GlWindow {
     /// set up with `font` (a TTF/OTF file) as its UI font when given.
     /// `vsync`: wait for vertical sync on each frame (fine for one window;
     /// several windows waiting in turn would halve their frame rate).
+    /// `transparent`: the window has an alpha channel, and what isn't painted
+    /// shows what is behind it.
     pub fn new(
         event_loop: &ActiveEventLoop,
         attributes: WindowAttributes,
         font: Option<&[u8]>,
         vsync: bool,
+        transparent: bool,
     ) -> Result<Self, String> {
         // glutin's config picker and egui_glow's painter setup can only report
         // failure by panicking; turn that into an error instead of a crash.
         catch_unwind(AssertUnwindSafe(|| {
-            Self::create(event_loop, attributes, font, vsync)
+            Self::create(event_loop, attributes, font, vsync, transparent)
         }))
         .unwrap_or_else(|_| Err("OpenGL setup panicked".into()))
     }
@@ -52,17 +58,30 @@ impl GlWindow {
         attributes: WindowAttributes,
         font: Option<&[u8]>,
         vsync: bool,
+        transparent: bool,
     ) -> Result<Self, String> {
+        let attributes = attributes.with_transparent(transparent);
         let template = ConfigTemplateBuilder::new()
             .prefer_hardware_accelerated(None)
             .with_depth_size(0)
             .with_stencil_size(0)
-            .with_transparency(false);
+            .with_transparency(transparent);
         let (window, gl_config) = DisplayBuilder::new()
             .with_preference(ApiPreference::FallbackEgl)
             .with_window_attributes(Some(attributes.clone()))
-            .build(event_loop, template, |mut configs| {
-                configs.next().expect("no OpenGL config available")
+            .build(event_loop, template, |configs| {
+                // With transparency, the first config that really has it.
+                configs
+                    .reduce(|best, next| {
+                        let see_through =
+                            |c: &glutin::config::Config| c.supports_transparency().unwrap_or(false);
+                        if transparent && !see_through(&best) && see_through(&next) {
+                            next
+                        } else {
+                            best
+                        }
+                    })
+                    .expect("no OpenGL config available")
             })
             .map_err(|e| format!("choosing OpenGL config: {e}"))?;
         let window = match window {
@@ -129,6 +148,7 @@ impl GlWindow {
 
         Ok(Self {
             egui,
+            transparent,
             gl_surface,
             gl_context,
             window,
@@ -163,6 +183,11 @@ impl GlWindow {
             return false;
         }
         self.egui.run(&self.window, ui);
+        if self.transparent {
+            self.egui
+                .painter
+                .clear(self.window.inner_size().into(), [0.0; 4]);
+        }
         self.egui.paint(&self.window);
         if present && let Err(e) = self.gl_surface.swap_buffers(&self.gl_context) {
             log::error!("swapping buffers: {e}");

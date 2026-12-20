@@ -39,6 +39,8 @@ const HOVER_TIME: f32 = 0.12;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuItem {
     Take,
+    /// Opens a capture to pick the area to record.
+    Record,
     Settings,
     /// Only while Snipping Tool also takes PrintScreen.
     FixConflict,
@@ -49,6 +51,7 @@ impl MenuItem {
     pub fn label(self) -> &'static str {
         match self {
             Self::Take => "Take screenshot",
+            Self::Record => "Record screen…",
             Self::Settings => "Settings…",
             Self::FixConflict => "Fix PrintScreen conflict…",
             Self::Quit => "Quit",
@@ -66,7 +69,7 @@ impl MenuItem {
 
 /// The entries, top to bottom; Quit comes after a separator.
 pub fn items(show_fix: bool) -> Vec<MenuItem> {
-    let mut items = vec![MenuItem::Take, MenuItem::Settings];
+    let mut items = vec![MenuItem::Take, MenuItem::Record, MenuItem::Settings];
     if show_fix {
         items.push(MenuItem::FixConflict);
     }
@@ -244,6 +247,11 @@ fn paint_item(painter: &Painter, item: MenuItem, rect: Rect, lit: f32, down: boo
 fn paint_icon(painter: &Painter, item: MenuItem, c: Pos2, ink: Color32) {
     let stroke = Stroke::new(1.6, ink);
     match item {
+        // A record button: a red dot in a ring.
+        MenuItem::Record => {
+            painter.circle_stroke(c, 6.5, stroke);
+            painter.circle_filled(c, 3.5, Color32::from_rgb(239, 68, 68));
+        }
         // The selection's corner marks.
         MenuItem::Take => {
             let (h, arm) = (6.5, 4.0);
@@ -315,12 +323,18 @@ mod tests {
     fn the_fix_entry_shows_only_with_a_conflict() {
         assert_eq!(
             items(false),
-            [MenuItem::Take, MenuItem::Settings, MenuItem::Quit]
+            [
+                MenuItem::Take,
+                MenuItem::Record,
+                MenuItem::Settings,
+                MenuItem::Quit
+            ]
         );
         assert_eq!(
             items(true),
             [
                 MenuItem::Take,
+                MenuItem::Record,
                 MenuItem::Settings,
                 MenuItem::FixConflict,
                 MenuItem::Quit
@@ -331,8 +345,8 @@ mod tests {
     #[test]
     fn quit_sits_below_a_separator() {
         let layout = menu_layout(&items(false));
-        let (_, settings) = layout.items[1];
-        let (_, quit) = layout.items[2];
+        let (_, settings) = layout.items[2];
+        let (_, quit) = layout.items[3];
         assert!(settings.bottom() < layout.separator && layout.separator < quit.top());
         assert_eq!(layout.size.y, quit.bottom() + PADDING);
         assert!(menu_layout(&items(true)).size.y > layout.size.y);
@@ -435,6 +449,7 @@ mod tests {
         let mut h = Harness::new();
         assert_eq!(h.frame(vec![key(Key::ArrowDown)]), None);
         assert_eq!(h.frame(vec![key(Key::ArrowDown)]), None);
+        assert_eq!(h.frame(vec![key(Key::ArrowDown)]), None);
         assert_eq!(
             h.frame(vec![key(Key::Enter)]),
             Some(MenuOutcome::Chose(MenuItem::Settings))
@@ -442,7 +457,7 @@ mod tests {
         assert_eq!(h.frame(vec![key(Key::ArrowUp)]), None);
         assert_eq!(
             h.frame(vec![key(Key::Enter)]),
-            Some(MenuOutcome::Chose(MenuItem::Take))
+            Some(MenuOutcome::Chose(MenuItem::Record))
         );
         assert_eq!(h.frame(vec![key(Key::Escape)]), Some(MenuOutcome::Close));
     }

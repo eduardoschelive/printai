@@ -23,11 +23,15 @@ pub fn screenshot_file_name(
     n: u32,
     format: ImageFormat,
 ) -> String {
+    file_name(pattern, now, n, format.extension())
+}
+
+/// `pattern` filled in for `now`, with `-n` when `n` > 0 and `.ext`.
+pub fn file_name(pattern: &str, now: NaiveDateTime, n: u32, ext: &str) -> String {
     let base = pattern
         .trim()
         .replace("{date}", &now.format("%Y-%m-%d").to_string())
         .replace("{time}", &now.format("%H-%M-%S").to_string());
-    let ext = format.extension();
     if n == 0 {
         format!("{base}.{ext}")
     } else {
@@ -60,6 +64,44 @@ pub fn save_image(
         ErrorKind::AlreadyExists,
         "too many screenshots with the same name",
     ))
+}
+
+/// Reserves a new, empty file in `dir` (created if missing) named after
+/// `pattern` with extension `ext`, for a recording to be written into.
+/// Existing files are never touched.
+pub fn new_file(
+    dir: &Path,
+    pattern: &str,
+    ext: &str,
+    now: NaiveDateTime,
+) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    for n in 0..MAX_SUFFIX {
+        let path = dir.join(file_name(pattern, now, n, ext));
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(_) => return Ok(path),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        ErrorKind::AlreadyExists,
+        "too many files with the same name",
+    ))
+}
+
+/// Shows the system Save As dialog for a recording (`ext` is `gif` or
+/// `mp4`); blocks until it closes.
+pub fn ask_recording_path(dir: Option<&Path>, file_name: &str, ext: &str) -> Option<PathBuf> {
+    let label = format!("{} file", ext.to_ascii_uppercase());
+    let mut dialog = rfd::FileDialog::new()
+        .set_title("Save recording")
+        .set_file_name(file_name)
+        .add_filter(label, &[ext]);
+    if let Some(dir) = dir {
+        dialog = dialog.set_directory(dir);
+    }
+    dialog.save_file()
 }
 
 /// Writes `img` to `path`, which the user picked in a Save As dialog
@@ -165,6 +207,18 @@ mod tests {
             screenshot_file_name("bug-report", now, 3, ImageFormat::Png),
             "bug-report-3.png"
         );
+    }
+
+    #[test]
+    fn new_files_never_replace_old_ones() {
+        let tmp = tempfile::tempdir().unwrap();
+        let now = dt(2026, 12, 18, 9, 0, 0);
+        let first = new_file(tmp.path(), "rec", "gif", now).unwrap();
+        std::fs::write(&first, "kept").unwrap();
+        let second = new_file(tmp.path(), "rec", "gif", now).unwrap();
+        assert_eq!(first.file_name().unwrap(), "rec.gif");
+        assert_eq!(second.file_name().unwrap(), "rec-1.gif");
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "kept");
     }
 
     #[test]

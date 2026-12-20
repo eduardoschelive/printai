@@ -21,6 +21,8 @@ pub enum BarButton {
     Width,
     Undo,
     Redo,
+    /// Starts, pauses and resumes a recording of the selection.
+    Record,
     Cancel,
     Save,
     Copy,
@@ -43,7 +45,7 @@ impl BarButton {
         Self::Undo,
         Self::Redo,
     ];
-    const ACTIONS: [BarButton; 3] = [Self::Cancel, Self::Save, Self::Copy];
+    const ACTIONS: [BarButton; 4] = [Self::Record, Self::Cancel, Self::Save, Self::Copy];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -52,6 +54,7 @@ impl BarButton {
             Self::Width => "Width",
             Self::Undo => "Undo",
             Self::Redo => "Redo",
+            Self::Record => "Record",
             Self::Cancel => "Cancel",
             Self::Save => "Save",
             Self::Copy => "Copy",
@@ -66,6 +69,7 @@ impl BarButton {
             Self::Width => "width",
             Self::Undo => "undo",
             Self::Redo => "redo",
+            Self::Record => "record",
             Self::Cancel => "cancel",
             Self::Save => "save",
             Self::Copy => "copy",
@@ -83,7 +87,7 @@ impl BarButton {
             Self::Tool(_) => 1,
             Self::Color | Self::Width => 2,
             Self::Undo | Self::Redo => 3,
-            Self::Cancel | Self::Save | Self::Copy => 4,
+            Self::Record | Self::Cancel | Self::Save | Self::Copy => 4,
         }
     }
 }
@@ -379,6 +383,7 @@ pub fn tooltip(button: BarButton, enter: EnterAction, keys: &Keymap) -> String {
         BarButton::Redo => Some(Command::Redo),
         BarButton::Save => Some(Command::Save),
         BarButton::Copy => Some(Command::Copy),
+        BarButton::Record => Some(Command::Record),
         BarButton::Color | BarButton::Width | BarButton::Cancel => None,
     };
     let mut keys: Vec<String> = command
@@ -446,6 +451,7 @@ mod tests {
                 BarButton::Width,
                 BarButton::Undo,
                 BarButton::Redo,
+                BarButton::Record,
                 BarButton::Cancel,
                 BarButton::Save,
                 BarButton::Copy,
@@ -481,7 +487,7 @@ mod tests {
                 BarButton::Tool(Tool::Ellipse),
             ]
         );
-        assert_eq!(order.len(), 9 + 3);
+        assert_eq!(order.len(), 9 + 4);
         // Width | tools | color | actions.
         assert_eq!(bar.separators.len(), 3);
         let right = bar.buttons.last().unwrap().1.max.x;

@@ -3,9 +3,11 @@
 
 use crate::config::{self, Config};
 use crate::platform::{self, autostart, capture, clipboard, save, snipping, tray};
+use crate::recording::{RecordingSession, SessionEvent};
 use image::RgbaImage;
 use printai_editor::annotation::Style;
 use printai_editor::compose::crop_desktop;
+use printai_editor::desktop::Recording;
 use printai_editor::desktop::{DeskRect, Desktop};
 use printai_editor::edit_bar::BarButton;
 use printai_editor::menu_ui::{MenuItem, MenuOutcome};
@@ -13,11 +15,14 @@ use printai_editor::menu_window::MenuWindow;
 use printai_editor::options::{EnterAction, ImageFormat};
 use printai_editor::overlay_ui::{Action, CaptureMode, OverlayOutcome};
 use printai_editor::overlay_window::{OverlayWindow, overlay_window_size};
+use printai_editor::recording::compose::{OutputFormat, choose_format};
+use printai_editor::recording::gif::encode_gif;
+use printai_editor::recording::store::FrameReader;
 use printai_editor::session::Session;
 use printai_editor::settings_ui::{SettingsAction, SettingsModel};
 use printai_editor::settings_window::SettingsWindow;
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tray_icon::TrayIconEvent;
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
@@ -39,7 +44,26 @@ pub enum AppEvent {
     },
     /// A delayed capture's wait is over.
     DelayDone(u64),
+    /// A finished recording was saved or copied (`None`: the Save As dialog
+    /// was closed), or couldn't be.
+    RecordingDone(Result<Option<Action>, String>),
 }
+
+/// A recording over the open selection.
+struct ActiveRecording {
+    /// `None` once it is being saved.
+    session: Option<RecordingSession>,
+    /// The recorded monitor (an overlay index).
+    monitor: usize,
+    /// The frames' temp file (kept if saving fails).
+    temp: PathBuf,
+    /// The drawings last handed to the session, by `Desktop::revision`.
+    revision: u64,
+}
+
+/// How often the app checks on a recording: the timer, the drawings,
+/// whether clicks go through.
+const RECORDING_TICK: Duration = Duration::from_millis(30);
 
 pub enum SnippingAnswer {
     Fixed,
@@ -177,6 +201,8 @@ pub struct App {
     /// Counts delayed captures; only the latest one's ticks count, and
     /// PrintScreen calls a pending one off.
     delay_id: u64,
+    /// The recording in progress, if any.
+    recording: Option<ActiveRecording>,
 }
 
 impl App {
@@ -202,6 +228,7 @@ impl App {
             autostart: false,
             picking_folder: false,
             delay_id: 0,
+            recording: None,
         }
     }
 
@@ -282,8 +309,213 @@ impl App {
         }
     }
 
+    /// The Record button, key or PrintScreen while recording: starts a
+    /// recording of the selection, or pauses and resumes it.
+    fn on_record(&mut self) {
+        let now = Instant::now();
+        if let Some(active) = self.recording.as_mut() {
+            let Some(session) = active.session.as_mut() else {
+                return; // Being saved.
+            };
+            session.toggle_pause(now);
+            let status = Recording {
+                monitor: active.monitor,
+                paused: session.is_paused(),
+                elapsed: session.recorded(now),
+            };
+            self.desk.set_recording(Some(status));
+            self.redraw_overlays();
+            return;
+        }
+        let (Some(monitor), Some(selection)) =
+            (self.desk.recordable_monitor(), self.desk.selection())
+        else {
+            return;
+        };
+        let Some(overlay) = self.overlays.get(monitor) else {
+            return;
+        };
+        let (p, s) = (overlay.monitor_position(), overlay.monitor_size());
+        let region = DeskRect::covering(selection);
+        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S%3f");
+        let temp = std::env::temp_dir()
+            .join("printai")
+            .join(format!("recording-{stamp}.bin"));
+        match RecordingSession::start((p.x, p.y, s.width, s.height), region, temp.clone()) {
+            Ok(session) => {
+                log::info!(
+                    "recording {}x{} at {},{}",
+                    region.w,
+                    region.h,
+                    region.x,
+                    region.y
+                );
+                self.recording = Some(ActiveRecording {
+                    session: Some(session),
+                    monitor,
+                    temp,
+                    revision: u64::MAX,
+                });
+                // The move tool lets clicks through to what is recorded.
+                self.desk.set_tool(printai_editor::annotation::Tool::Move);
+                self.desk.set_recording(Some(Recording {
+                    monitor,
+                    paused: false,
+                    elapsed: Duration::ZERO,
+                }));
+                self.redraw_overlays();
+            }
+            Err(e) => {
+                log::error!("starting a recording: {e}");
+                if let Some(overlay) = self.overlays.get_mut(monitor) {
+                    overlay.notify("Couldn't start recording");
+                }
+            }
+        }
+    }
+
+    fn redraw_overlays(&self) {
+        for overlay in &self.overlays {
+            overlay.request_redraw();
+        }
+    }
+
+    /// Every `RECORDING_TICK` while recording: the elapsed time, the
+    /// drawings for the frames, where clicks go, the limit and failures.
+    fn recording_tick(&mut self) {
+        let now = Instant::now();
+        let Some(active) = self.recording.as_mut() else {
+            return;
+        };
+        let Some(session) = active.session.as_mut() else {
+            return;
+        };
+        let revision = self.desk.revision();
+        if revision != active.revision {
+            active.revision = revision;
+            let annotations = self.desk.annotations();
+            session.set_annotations(
+                annotations.iter().cloned().collect(),
+                annotations.is_drawing(),
+            );
+        }
+        let notice = match session.poll(now) {
+            SessionEvent::Running => None,
+            SessionEvent::HitLimit => Some("Paused at 10 minutes"),
+            SessionEvent::Failed(reason) => {
+                log::error!("recording stopped: {reason}");
+                Some("Recording stopped")
+            }
+        };
+        let status = Recording {
+            monitor: active.monitor,
+            paused: session.is_paused(),
+            elapsed: session.recorded(now),
+        };
+        let monitor = active.monitor;
+        self.desk.set_recording(Some(status));
+        if let Some(overlay) = self.overlays.get_mut(monitor) {
+            if let Some(text) = notice {
+                overlay.notify(text);
+            }
+            let through = platform::cursor_position()
+                .is_some_and(|cursor| overlay.clicks_through_at(&self.desk, cursor));
+            overlay.set_click_through(through);
+            overlay.request_redraw();
+        }
+    }
+
+    /// Save or Copy on a paused recording: the overlay holds "Saving…" while
+    /// a worker encodes it and puts it where `action` says.
+    fn finish_recording(&mut self, action: Action) {
+        let Some(active) = self.recording.as_mut() else {
+            return;
+        };
+        let Some(session) = active.session.take() else {
+            return;
+        };
+        let monitor = active.monitor;
+        // Enter does what the user set; "both" is a save that also copies.
+        let (action, copy) = match (action, self.config.enter_action) {
+            (Action::Enter, EnterAction::Copy) => (Action::Copy, true),
+            (Action::Enter, EnterAction::Save) => (Action::Save, self.config.copy_on_save),
+            (Action::Enter, EnterAction::CopyAndSave) => (Action::Save, true),
+            (Action::Copy, _) => (Action::Copy, true),
+            (action, _) => (action, self.config.copy_on_save),
+        };
+        let custom_changed = self.config.custom != self.desk.custom();
+        self.config.custom = self.desk.custom();
+        if remember_style(&mut self.config, self.desk.style()) || custom_changed {
+            self.store_config();
+        }
+        let holder = self.desk.toolbar_monitor().unwrap_or(monitor);
+        for (i, overlay) in self.overlays.iter_mut().enumerate() {
+            if i == holder {
+                overlay.hold("Saving…");
+                overlay.set_click_through(true);
+            } else {
+                overlay.close(false, None);
+            }
+        }
+        let job = SaveJob {
+            action,
+            copy,
+            setting: self.config.record_format,
+            gif_limit: self.config.gif_limit,
+            save_dir: save_folder(&self.config),
+            file_name: self.config.file_name.clone(),
+        };
+        let proxy = self.proxy.clone();
+        let spawned = std::thread::Builder::new()
+            .name("save-recording".into())
+            .spawn(move || {
+                let result = session
+                    .finish(Instant::now())
+                    .and_then(|reader| save_recording(&reader, &job));
+                let _ = proxy.send_event(AppEvent::RecordingDone(result));
+            });
+        if let Err(e) = spawned {
+            log::error!("starting to save the recording: {e}");
+            self.recording_done(Err(e.to_string()));
+        }
+    }
+
+    /// A recording was saved (or not): says so and closes the overlay.
+    fn recording_done(&mut self, result: Result<Option<Action>, String>) {
+        let temp = self.recording.take().map(|r| r.temp);
+        let toast = match result {
+            Ok(saved) => {
+                if let Some(temp) = &temp
+                    && let Err(e) = std::fs::remove_file(temp)
+                {
+                    log::warn!("deleting {}: {e}", temp.display());
+                }
+                match saved {
+                    Some(Action::Copy) => Some("Copied"),
+                    Some(_) => Some("Saved"),
+                    None => None,
+                }
+            }
+            Err(e) => {
+                log::error!(
+                    "saving the recording: {e} (frames kept in {})",
+                    temp.as_deref()
+                        .map_or_else(String::new, |p| p.display().to_string())
+                );
+                Some("Couldn't save the recording")
+            }
+        };
+        // Kept until the overlay is gone (see the discard path).
+        self.close_selection(None, toast);
+    }
+
     fn on_printscreen(&mut self, event_loop: &ActiveEventLoop) {
         self.cancel_delay();
+        // While recording, PrintScreen pauses and resumes.
+        if self.recording.is_some() {
+            self.on_record();
+            return;
+        }
         if self.session.is_some() {
             self.recapture();
         } else {
@@ -591,7 +823,7 @@ impl App {
 
     fn menu_chose(&mut self, event_loop: &ActiveEventLoop, item: MenuItem) {
         match item {
-            MenuItem::Take => self.capture_from_tray(event_loop),
+            MenuItem::Take | MenuItem::Record => self.capture_from_tray(event_loop),
             MenuItem::Settings => self.open_settings(event_loop),
             MenuItem::FixConflict => self.ask_about_snipping(),
             MenuItem::Quit => event_loop.exit(),
@@ -653,6 +885,8 @@ impl App {
             format: self.config.format,
             file_name: self.config.file_name.clone(),
             keymap: self.config.keymap.clone(),
+            record_format: self.config.record_format,
+            gif_limit: self.config.gif_limit,
             file_name_example: save::screenshot_file_name(
                 &self.config.file_name,
                 chrono::Local::now().naive_local(),
@@ -763,6 +997,8 @@ impl App {
                     platform::open_folder(dir);
                 }
             }
+            SettingsAction::SetRecordFormat(format) => config.record_format = format,
+            SettingsAction::SetGifLimit(seconds) => config.gif_limit = seconds,
             SettingsAction::SetShortcut(command, combo) => {
                 config.keymap.bind(command, combo);
             }
@@ -866,7 +1102,69 @@ fn export(image: &RgbaImage, action: Action, target: &ExportTarget) {
     }
 }
 
+/// What saving a recording needs from the settings.
+struct SaveJob {
+    action: Action,
+    /// Also put the file on the clipboard.
+    copy: bool,
+    setting: printai_editor::options::RecordFormat,
+    gif_limit: u32,
+    save_dir: Option<PathBuf>,
+    file_name: String,
+}
+
+/// Encodes `reader` as GIF or MP4 into the place `job.action` says: the
+/// save folder, a Save As path, or the clips folder for Copy. `None` when
+/// the Save As dialog was closed.
+fn save_recording(reader: &FrameReader, job: &SaveJob) -> Result<Option<Action>, String> {
+    let format = choose_format(job.setting, reader.duration(), job.gif_limit);
+    let ext = match format {
+        OutputFormat::Gif => "gif",
+        OutputFormat::Mp4 => "mp4",
+    };
+    let now = chrono::Local::now().naive_local();
+    let path = match job.action {
+        Action::SaveAs => {
+            let name = save::file_name(&job.file_name, now, 0, ext);
+            match save::ask_recording_path(job.save_dir.as_deref(), &name, ext) {
+                Some(path) => path,
+                None => return Ok(None),
+            }
+        }
+        Action::Copy => save::new_file(&platform::record::clips_dir(), &job.file_name, ext, now)
+            .map_err(|e| format!("making the clip file: {e}"))?,
+        Action::Save | Action::Enter => {
+            let dir = job.save_dir.as_deref().ok_or("no folder to save in")?;
+            save::new_file(dir, &job.file_name, ext, now)
+                .map_err(|e| format!("making the file in {}: {e}", dir.display()))?
+        }
+    };
+    match format {
+        OutputFormat::Gif => {
+            encode_gif(reader, &path).map_err(|e| format!("writing the GIF: {e}"))?
+        }
+        OutputFormat::Mp4 => platform::mp4::encode_mp4(reader, &path)?,
+    }
+    log::info!("recording saved to {}", path.display());
+    if job.copy {
+        clipboard::copy_file(&path)?;
+    }
+    Ok(Some(job.action))
+}
+
 impl ApplicationHandler<AppEvent> for App {
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let recording = self.recording.as_ref().is_some_and(|r| r.session.is_some());
+        if recording {
+            self.recording_tick();
+            event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(
+                Instant::now() + RECORDING_TICK,
+            ));
+        } else {
+            event_loop.set_control_flow(winit::event_loop::ControlFlow::Wait);
+        }
+    }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.started {
             return;
@@ -886,6 +1184,7 @@ impl ApplicationHandler<AppEvent> for App {
             }
         }
         self.build_overlays(event_loop);
+        platform::record::clean_clips();
         match MenuWindow::new(event_loop, self.font.as_deref()) {
             Ok(menu) => {
                 platform::tweak_menu_window(menu.window());
@@ -906,6 +1205,7 @@ impl ApplicationHandler<AppEvent> for App {
                     tray.set_tooltip(&format!("printaí: capturing in {left}…"));
                 }
             }
+            AppEvent::RecordingDone(result) => self.recording_done(result),
             AppEvent::DelayDone(id) => {
                 if id == self.delay_id {
                     self.on_printscreen(event_loop);
@@ -958,11 +1258,24 @@ impl ApplicationHandler<AppEvent> for App {
             }
         }
         match outcome {
+            Some(OverlayOutcome::Finish(_, action)) if self.recording.is_some() => {
+                self.finish_recording(action);
+            }
             Some(OverlayOutcome::Finish(rect, action)) => self.finish(rect, action),
+            Some(OverlayOutcome::Cancelled) if self.recording.is_some() => {
+                if let Some(session) = self.recording.take().and_then(|r| r.session) {
+                    session.discard();
+                }
+                // The recording state stays until the overlay is gone, so its
+                // fade shows the live screen, not the old frozen capture (the
+                // next capture starts a new desktop).
+                self.close_selection(None, None);
+            }
             Some(OverlayOutcome::ModeChanged(mode)) => self.mode_changed(mode),
             Some(OverlayOutcome::Cancelled) => {
                 self.close_selection(None, None);
             }
+            Some(OverlayOutcome::Record) => self.on_record(),
             None => {}
         }
     }
