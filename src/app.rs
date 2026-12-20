@@ -766,7 +766,6 @@ impl App {
             SettingsAction::SetShortcut(command, combo) => {
                 config.keymap.bind(command, combo);
             }
-            SettingsAction::ResetShortcuts => config.keymap = Default::default(),
             SettingsAction::ResetSettings => {
                 // Only printaí's own file: Start with Windows lives in the
                 // registry and keeps its switch.

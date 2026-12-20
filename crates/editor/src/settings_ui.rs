@@ -78,19 +78,17 @@ pub enum Section {
     Capture,
     Drawing,
     Toolbar,
-    Shortcuts,
     Colors,
     Saving,
     About,
 }
 
 impl Section {
-    pub const ALL: [Section; 8] = [
+    pub const ALL: [Section; 7] = [
         Self::General,
         Self::Capture,
         Self::Drawing,
         Self::Toolbar,
-        Self::Shortcuts,
         Self::Colors,
         Self::Saving,
         Self::About,
@@ -102,7 +100,6 @@ impl Section {
             Self::Capture => "Capture",
             Self::Drawing => "Drawing",
             Self::Toolbar => "Toolbar",
-            Self::Shortcuts => "Shortcuts",
             Self::Colors => "Colors",
             Self::Saving => "Saving",
             Self::About => "About",
@@ -197,8 +194,6 @@ pub enum SettingsAction {
     ResetSettings,
     /// Give a command a key combination, or take it away.
     SetShortcut(Command, Option<KeyCombo>),
-    /// Back to the built-in shortcuts.
-    ResetShortcuts,
 }
 
 /// The on/off settings.
@@ -238,8 +233,8 @@ pub enum Control {
     /// The editing bar's buttons in order, each shown or not, and the tool
     /// a capture starts with.
     Toolbar(Vec<(BarButton, bool)>, Tool, Keymap),
-    /// Every command with its shortcut, to change.
-    Shortcuts(Keymap),
+    /// Shortcuts to change, each with a small label (may be empty).
+    Keys(Vec<(&'static str, Command)>, Keymap),
     /// The file name pattern, and a name it gives now.
     FileName(String, String),
     /// A button that asks for a second click before acting.
@@ -299,10 +294,9 @@ const FILE_NAME_WIDTH: f32 = 250.0;
 const TOOLBAR_HEADER: f32 = 26.0;
 const TOOLBAR_ITEM: f32 = 30.0;
 
-/// The shortcuts list: a header, two columns of lines, a note under them.
-const SHORTCUT_LINE: f32 = 38.0;
-const SHORTCUTS_HEIGHT: f32 =
-    TOOLBAR_HEADER + Command::ALL.len().div_ceil(2) as f32 * SHORTCUT_LINE + 28.0;
+/// A shortcut button, and the room for each in a row of them.
+const KEY_PILL: Vec2 = vec2(110.0, 28.0);
+const KEY_CELL_GAP: f32 = 12.0;
 
 fn toolbar_height(items: usize) -> f32 {
     TOOLBAR_HEADER + items as f32 * TOOLBAR_ITEM
@@ -358,7 +352,13 @@ impl Control {
                 vec2(choice.labels().len() as f32 * choice.cell_width(), 34.0)
             }
             Self::Toolbar(items, ..) => vec2(row_width, toolbar_height(items.len())),
-            Self::Shortcuts(_) => vec2(row_width, SHORTCUTS_HEIGHT),
+            Self::Keys(entries, _) => {
+                let labeled = entries.iter().any(|(label, _)| !label.is_empty());
+                vec2(
+                    entries.len() as f32 * (KEY_PILL.x + KEY_CELL_GAP) - KEY_CELL_GAP,
+                    KEY_PILL.y + if labeled { 18.0 } else { 0.0 },
+                )
+            }
             Self::FileName(..) => vec2(FILE_NAME_WIDTH, 32.0),
             Self::Confirm(..) => vec2(BUTTON_WIDTH, 32.0),
             Self::Colors(_, _, colors) => {
@@ -379,7 +379,6 @@ impl Control {
             Self::Preview(_) => PREVIEW_HEIGHT,
             Self::Palette(colors) => palette_height(colors.len()) + 16.0,
             Self::Toolbar(items, ..) => toolbar_height(items.len()) + 8.0,
-            Self::Shortcuts(_) => SHORTCUTS_HEIGHT + 8.0,
             _ => ROW_HEIGHT,
         }
     }
@@ -470,6 +469,18 @@ pub fn rows(section: Section, model: &SettingsModel) -> Vec<Row> {
                 "Zoom in by the cursor while you pick an area.",
                 Control::Switch(Switch::Magnifier, model.magnifier),
             ),
+            row(
+                "Mode keys",
+                "Switch modes while capturing.",
+                Control::Keys(
+                    vec![
+                        ("Area", Command::Mode(CaptureMode::Area)),
+                        ("Screen", Command::Mode(CaptureMode::Screen)),
+                        ("All screens", Command::Mode(CaptureMode::AllScreens)),
+                    ],
+                    model.keymap.clone(),
+                ),
+            ),
         ],
         Section::Drawing => vec![
             row(
@@ -487,6 +498,11 @@ pub fn rows(section: Section, model: &SettingsModel) -> Vec<Row> {
                 Control::Widths(model.style.width, model.custom.width),
             ),
             row(
+                "Delete drawing",
+                "Takes away the drawing picked with the move tool.",
+                Control::Keys(vec![("", Command::Delete)], model.keymap.clone()),
+            ),
+            row(
                 "Remember last used",
                 "Start where your last capture left off.",
                 Control::Switch(Switch::RememberStyle, model.remember_style),
@@ -502,7 +518,6 @@ pub fn rows(section: Section, model: &SettingsModel) -> Vec<Row> {
                 model.keymap.clone(),
             ),
         )],
-        Section::Shortcuts => vec![row("", "", Control::Shortcuts(model.keymap.clone()))],
         Section::Colors => vec![
             row("", "", Control::Palette(model.palette.colors().to_vec())),
             row(
@@ -541,6 +556,18 @@ pub fn rows(section: Section, model: &SettingsModel) -> Vec<Row> {
                         .iter()
                         .position(|f| *f == model.format)
                         .unwrap_or(0),
+                ),
+            ),
+            row(
+                "Keys",
+                "Finish a capture from the keyboard.",
+                Control::Keys(
+                    vec![
+                        ("Save", Command::Save),
+                        ("Save as", Command::SaveAs),
+                        ("Copy", Command::Copy),
+                    ],
+                    model.keymap.clone(),
                 ),
             ),
             row(
@@ -611,7 +638,7 @@ pub fn segments(rect: Rect, n: usize) -> Vec<Rect> {
 }
 
 /// The sidebar's items, indexed by `Section as usize`.
-pub fn sidebar(screen: Rect) -> [(Section, Rect); 8] {
+pub fn sidebar(screen: Rect) -> [(Section, Rect); 7] {
     Section::ALL.map(|section| {
         // The first label sits level with the section heading.
         let top = screen.top() + TITLE_HEIGHT + 28.0;
@@ -819,6 +846,14 @@ pub fn settings_ui(
     let model = &state
         .editor
         .map_or_else(|| model.clone(), |editor| editor.draft.apply(model));
+    // Keys pressed for a shortcut waiting for new ones (before the rows, so
+    // a click on a shortcut button can start waiting again).
+    actions.extend(listen_for_keys(
+        ui,
+        &model.keymap,
+        &mut state.listening,
+        &mut state.shortcut_note,
+    ));
     let rows = rows(state.section, model);
     let layouts = layout(screen, &rows);
     for (i, (row, at)) in rows.iter().zip(&layouts).enumerate() {
@@ -838,16 +873,15 @@ pub fn settings_ui(
                 id,
                 (items, *start, keys),
                 at.control,
-                &mut state.toolbar_drag,
+                (&mut state.toolbar_drag, &mut state.listening),
             ),
-            Control::Shortcuts(keys) => shortcuts_ui(
+            Control::Keys(entries, keys) => keys_ui(
                 ui,
                 &content,
                 id,
-                keys,
+                (entries, keys),
                 at.control,
                 &mut state.listening,
-                &mut state.shortcut_note,
             ),
             Control::FileName(pattern, _) => file_name_ui(ui, &content, id, pattern, at.control),
             control => control_ui(
@@ -862,6 +896,18 @@ pub fn settings_ui(
             ),
         };
         actions.extend(action);
+    }
+    if let Some(note) = &state.shortcut_note {
+        content.text(
+            pos2(
+                screen.left() + CONTENT_LEFT,
+                screen.bottom() - CONTENT_RIGHT,
+            ) + shift,
+            Align2::LEFT_BOTTOM,
+            note.as_str(),
+            FontId::proportional(12.5),
+            WARNING,
+        );
     }
     if state.section == Section::About {
         content.text(
@@ -1252,11 +1298,24 @@ fn editor_button(
 /// Where the toolbar list's lines and columns are.
 pub struct ToolbarLayout {
     pub reset: Rect,
+    /// Where each line's shortcut button starts, from the line's left.
+    pub key_x: f32,
     /// One line per item, top to bottom.
     pub lines: Vec<Rect>,
     /// Columns: the "starts with" dot and the shown switch, as x centers.
     pub start_x: f32,
     pub switch_x: f32,
+}
+
+impl ToolbarLayout {
+    /// Line `i`'s shortcut button.
+    pub fn key_pill(&self, i: usize) -> Rect {
+        let line = self.lines[i];
+        Rect::from_min_size(
+            pos2(line.left() + self.key_x, line.center().y - KEY_PILL.y / 2.0),
+            KEY_PILL,
+        )
+    }
 }
 
 pub fn toolbar_layout(rect: Rect, items: usize) -> ToolbarLayout {
@@ -1273,21 +1332,23 @@ pub fn toolbar_layout(rect: Rect, items: usize) -> ToolbarLayout {
         .collect();
     ToolbarLayout {
         reset: Rect::from_min_size(rect.left_top() + vec2(112.0, 0.0), vec2(44.0, 18.0)),
+        key_x: 184.0,
         lines,
         start_x: rect.right() - 110.0,
         switch_x: rect.right() - 26.0,
     }
 }
 
-/// `button`'s shortcut as `keys` sets it, if it has one.
-fn shortcut_label(button: BarButton, keys: &Keymap) -> String {
-    let command = match button {
-        BarButton::Tool(tool) => Command::Tool(tool),
-        BarButton::Undo => Command::Undo,
-        BarButton::Redo => Command::Redo,
-        _ => return String::new(),
-    };
-    keys.combo(command).map(KeyCombo::label).unwrap_or_default()
+/// The command a bar button's shortcut runs, if it has one.
+fn button_command(button: BarButton) -> Option<Command> {
+    match button {
+        BarButton::Tool(tool) => Some(Command::Tool(tool)),
+        BarButton::Undo => Some(Command::Undo),
+        BarButton::Redo => Some(Command::Redo),
+        BarButton::Save => Some(Command::Save),
+        BarButton::Copy => Some(Command::Copy),
+        BarButton::Color | BarButton::Width | BarButton::Cancel => None,
+    }
 }
 
 /// The editing bar's buttons as a list: drag one by its line to move it,
@@ -1298,7 +1359,7 @@ fn toolbar_ui(
     id: Id,
     (items, start, keys): (&[(BarButton, bool)], Tool, &Keymap),
     rect: Rect,
-    drag: &mut Option<(usize, f32)>,
+    (drag, listening): (&mut Option<(usize, f32)>, &mut Option<Command>),
 ) -> Option<SettingsAction> {
     let layout = toolbar_layout(rect, items.len());
     let small = FontId::proportional(12.0);
@@ -1366,7 +1427,12 @@ fn toolbar_ui(
             _ => *line,
         };
         let controls_left = layout.start_x - 30.0;
-        let grip = Rect::from_min_max(line.min, pos2(controls_left, line.max.y));
+        // The line drags from anywhere but its shortcut and switches.
+        let grip_right = match button_command(*button) {
+            Some(_) => line.left() + layout.key_x - 6.0,
+            None => controls_left,
+        };
+        let grip = Rect::from_min_max(line.min, pos2(grip_right, line.max.y));
         let response = ui
             .interact(grip, id.with("grip"), Sense::drag())
             .on_hover_cursor(CursorIcon::Grab);
@@ -1429,15 +1495,31 @@ fn toolbar_ui(
             FontId::proportional(13.5),
             ink,
         );
-        painter.text(
-            pos2(drawn.left() + 190.0, drawn.center().y),
-            Align2::LEFT_CENTER,
-            shortcut_label(*button, keys),
-            FontId::proportional(12.0),
-            TEXT_MUTED,
-        );
+        let command = button_command(*button);
         if dragging {
+            if let Some(command) = command {
+                let pill = Rect::from_min_size(
+                    pos2(
+                        drawn.left() + layout.key_x,
+                        drawn.center().y - KEY_PILL.y / 2.0,
+                    ),
+                    KEY_PILL,
+                );
+                paint_key_pill(painter, pill, keys.combo(command), false, 0.0);
+            }
             continue;
+        }
+        // Its shortcut: click it, then press the new keys.
+        if let Some(command) = command {
+            let pill = layout.key_pill(i);
+            let waiting = *listening == Some(command);
+            let response = clickable(ui, id.with("key"), pill);
+            let t = hover(ui, id.with("key"), &response);
+            let drawn_pill = pill.translate(vec2(0.0, drawn.center().y - line.center().y));
+            paint_key_pill(painter, drawn_pill, keys.combo(command), waiting, t);
+            if response.clicked() {
+                *listening = Some(command);
+            }
         }
 
         // The tool a capture starts with: a dot, for shown tools.
@@ -1498,165 +1580,130 @@ fn toolbar_ui(
     action
 }
 
-/// Where the shortcut list's key buttons are, by command (`Command::ALL`
-/// order: the first half in the left column).
-pub fn shortcut_buttons(rect: Rect) -> Vec<Rect> {
-    let half = Command::ALL.len().div_ceil(2);
-    let column = (rect.width() - 32.0) / 2.0;
-    (0..Command::ALL.len())
+/// A shortcut button: the keys, "Press keys…" while waiting for new ones,
+/// "None" when there are none.
+fn paint_key_pill(painter: &Painter, rect: Rect, combo: Option<KeyCombo>, waiting: bool, t: f32) {
+    let (text, ink) = match (waiting, combo) {
+        (true, _) => ("Press keys…".to_owned(), TEXT),
+        (false, Some(combo)) => (combo.label(), TEXT),
+        (false, None) => ("None".to_owned(), TEXT_MUTED),
+    };
+    let border = if waiting {
+        ACCENT
+    } else {
+        lerp_color(SURFACE_HOVER, TEXT_MUTED, t)
+    };
+    painter.rect(
+        rect,
+        7.0,
+        lerp_color(SURFACE, SURFACE_HOVER, t),
+        Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        text,
+        FontId::proportional(12.5),
+        ink,
+    );
+}
+
+/// Where a row of shortcut buttons puts its `count` labels and buttons.
+pub fn key_cells(rect: Rect, count: usize) -> Vec<(Rect, Rect)> {
+    (0..count)
         .map(|i| {
-            let (col, line) = (i / half, i % half);
-            let right = rect.left() + column + col as f32 * (column + 32.0);
-            let top = rect.top() + TOOLBAR_HEADER + line as f32 * SHORTCUT_LINE + 4.0;
-            Rect::from_min_max(pos2(right - 118.0, top), pos2(right, top + 30.0))
+            let left = rect.left() + i as f32 * (KEY_PILL.x + KEY_CELL_GAP);
+            let pill = Rect::from_min_size(pos2(left, rect.bottom() - KEY_PILL.y), KEY_PILL);
+            let label = Rect::from_min_max(pos2(left, rect.top()), pos2(pill.right(), pill.top()));
+            (label, pill)
         })
         .collect()
 }
 
-/// Every command with its shortcut: click one, press the new keys
-/// (Backspace clears it, Esc keeps it). A key another command had moves
-/// over, and the note says so.
-fn shortcuts_ui(
+/// A row of shortcut buttons, each under its label.
+fn keys_ui(
     ui: &egui::Ui,
     painter: &Painter,
     id: Id,
-    keys: &Keymap,
+    (entries, keys): (&[(&'static str, Command)], &Keymap),
     rect: Rect,
+    listening: &mut Option<Command>,
+) -> Option<SettingsAction> {
+    for (i, ((label, command), (label_rect, pill))) in entries
+        .iter()
+        .zip(key_cells(rect, entries.len()))
+        .enumerate()
+    {
+        if !label.is_empty() {
+            painter.text(
+                label_rect.left_top(),
+                Align2::LEFT_TOP,
+                *label,
+                FontId::proportional(12.0),
+                TEXT_MUTED,
+            );
+        }
+        let id = id.with(i);
+        let response = clickable(ui, id, pill);
+        let t = hover(ui, id, &response);
+        paint_key_pill(
+            painter,
+            pill,
+            keys.combo(*command),
+            *listening == Some(*command),
+            t,
+        );
+        if response.clicked() {
+            *listening = Some(*command);
+        }
+    }
+    None
+}
+
+/// While a shortcut waits for its new keys: the first key pressed (with
+/// its modifiers) becomes it; Backspace clears it, Esc or a click anywhere
+/// keeps it. A key another command had moves over, and `note` says so.
+fn listen_for_keys(
+    ui: &egui::Ui,
+    keys: &Keymap,
     listening: &mut Option<Command>,
     note: &mut Option<String>,
 ) -> Option<SettingsAction> {
-    let mut action = None;
-    let small = FontId::proportional(12.0);
-    let header_y = rect.top() + 9.0;
-    painter.text(
-        pos2(rect.left(), header_y),
-        Align2::LEFT_CENTER,
-        "Click one, then press the new keys.",
-        small.clone(),
-        TEXT_MUTED,
-    );
-    let reset_rect = Rect::from_min_size(rect.left_top() + vec2(214.0, 0.0), vec2(44.0, 18.0));
-    let reset = clickable(ui, id.with("reset"), reset_rect);
-    let t = hover(ui, id.with("reset"), &reset);
-    painter.text(
-        pos2(reset_rect.left(), header_y),
-        Align2::LEFT_CENTER,
-        "Reset",
-        small,
-        lerp_color(ICON_TOP, TEXT, t),
-    );
-    if reset.clicked() {
+    let command = (*listening)?;
+    if ui.input(|i| i.pointer.any_pressed()) {
+        *listening = None;
+        return None;
+    }
+    let combo = ui.input(|i| i.events.iter().find_map(KeyCombo::from_event))?;
+    let plain = !(combo.ctrl || combo.shift || combo.alt);
+    if combo.key == egui::Key::Escape {
+        *listening = None;
+        return None;
+    }
+    if plain && matches!(combo.key, egui::Key::Backspace | egui::Key::Delete) {
         *listening = None;
         *note = None;
-        action = Some(SettingsAction::ResetShortcuts);
+        return Some(SettingsAction::SetShortcut(command, None));
     }
-
-    // The keys pressed for the shortcut being set.
-    if let Some(command) = *listening {
-        let events = ui.input(|i| i.events.clone());
-        for event in &events {
-            let Some(combo) = KeyCombo::from_event(event) else {
-                continue;
-            };
-            let plain = !(combo.ctrl || combo.shift || combo.alt);
-            if combo.key == egui::Key::Escape {
-                *listening = None;
-            } else if plain && matches!(combo.key, egui::Key::Backspace | egui::Key::Delete) {
-                *listening = None;
-                *note = None;
-                action = Some(SettingsAction::SetShortcut(command, None));
-            } else if combo.is_reserved() {
-                *note = Some("Enter finishes a capture; pick another key.".into());
-                continue;
-            } else {
-                *listening = None;
-                *note = keys
-                    .command(combo)
-                    .filter(|other| *other != command)
-                    .map(|other| {
-                        format!(
-                            "{} moved from {} to {}; {} has no shortcut now.",
-                            combo.label(),
-                            other.name(),
-                            command.name(),
-                            other.name()
-                        )
-                    });
-                action = Some(SettingsAction::SetShortcut(command, Some(combo)));
-            }
-            break;
-        }
+    if combo.is_reserved() {
+        *note = Some("Enter finishes a capture; pick another key.".into());
+        return None;
     }
-
-    let buttons = shortcut_buttons(rect);
-    let half = Command::ALL.len().div_ceil(2);
-    let column = (rect.width() - 32.0) / 2.0;
-    for (i, (command, button)) in Command::ALL.iter().zip(&buttons).enumerate() {
-        let id = id.with(("key", i));
-        let left = rect.left() + (i / half) as f32 * (column + 32.0);
-        painter.text(
-            pos2(left, button.center().y),
-            Align2::LEFT_CENTER,
-            command.name(),
-            FontId::proportional(13.5),
-            TEXT,
-        );
-        let response = clickable(ui, id, *button);
-        let t = hover(ui, id, &response);
-        let waiting = *listening == Some(*command);
-        let combo = keys.combo(*command);
-        let (text, ink) = match (waiting, combo) {
-            (true, _) => ("Press keys…".to_owned(), TEXT),
-            (false, Some(combo)) => (combo.label(), TEXT),
-            (false, None) => ("None".to_owned(), TEXT_MUTED),
-        };
-        let border = if waiting {
-            ACCENT
-        } else {
-            lerp_color(SURFACE_HOVER, TEXT_MUTED, t)
-        };
-        painter.rect(
-            *button,
-            8.0,
-            lerp_color(SURFACE, SURFACE_HOVER, t),
-            Stroke::new(1.0, border),
-            egui::StrokeKind::Inside,
-        );
-        painter.text(
-            button.center(),
-            Align2::CENTER_CENTER,
-            text,
-            FontId::proportional(12.5),
-            ink,
-        );
-        if response.clicked() {
-            *listening = (!waiting).then_some(*command);
-            *note = None;
-        }
-    }
-    // A press anywhere else stops waiting.
-    let pressed_elsewhere = ui.input(|i| {
-        i.pointer.any_pressed()
-            && i.pointer
-                .press_origin()
-                .is_some_and(|p| !buttons.iter().any(|b| b.contains(p)))
-    });
-    if pressed_elsewhere {
-        *listening = None;
-    }
-    if let Some(note) = note {
-        painter.text(
-            pos2(rect.left(), rect.bottom() - 10.0),
-            Align2::LEFT_CENTER,
-            note.as_str(),
-            FontId::proportional(12.5),
-            WARNING,
-        );
-    }
-    if listening.is_some() {
-        ui.ctx().request_repaint();
-    }
-    action
+    *listening = None;
+    *note = keys
+        .command(combo)
+        .filter(|other| *other != command)
+        .map(|other| {
+            format!(
+                "{} moved from {} to {}; {} has no shortcut now.",
+                combo.label(),
+                other.name(),
+                command.name(),
+                other.name()
+            )
+        });
+    Some(SettingsAction::SetShortcut(command, Some(combo)))
 }
 
 /// The file name pattern: typed in place, sent while it makes a valid name;
@@ -1990,7 +2037,7 @@ fn control_ui(
             }
             None
         }
-        Control::Toolbar(..) | Control::Shortcuts(..) | Control::FileName(..) => None,
+        Control::Toolbar(..) | Control::Keys(..) | Control::FileName(..) => None,
         Control::Link(label, url) => {
             let response = clickable(ui, id, rect);
             let t = hover(ui, id, &response);
@@ -2753,7 +2800,7 @@ mod tests {
             h.click(format[1].center()),
             vec![SettingsAction::SetFormat(ImageFormat::Jpeg)]
         );
-        let field = h.control(3).center();
+        let field = h.control(4).center();
         h.click(field);
         h.frame(vec![Event::Key {
             key: egui::Key::A,
@@ -2781,16 +2828,22 @@ mod tests {
         }])
     }
 
-    #[test]
-    fn a_shortcut_is_changed_by_pressing_the_new_keys() {
-        let mut h = Harness::new();
-        h.open(Section::Shortcuts);
-        let buttons = shortcut_buttons(h.control(0));
-        let rect = Command::ALL
+    /// The Toolbar list's shortcut button for `command`'s line.
+    fn toolbar_key(h: &Harness, command: Command) -> Rect {
+        let layout = toolbar_layout(h.control(0), BarButton::ARRANGEABLE.len());
+        let line = BarButton::ARRANGEABLE
             .iter()
-            .position(|c| *c == Command::Tool(Tool::Rect))
+            .position(|b| button_command(*b) == Some(command))
             .unwrap();
-        assert_eq!(h.click(buttons[rect].center()), vec![]);
+        layout.key_pill(line)
+    }
+
+    #[test]
+    fn a_toolbar_shortcut_is_changed_by_pressing_the_new_keys() {
+        let mut h = Harness::new();
+        h.open(Section::Toolbar);
+        let rect = toolbar_key(&h, Command::Tool(Tool::Rect));
+        assert_eq!(h.click(rect.center()), vec![]);
         assert_eq!(h.state.listening, Some(Command::Tool(Tool::Rect)));
         // Enter is refused, with a note.
         assert_eq!(press_key(&mut h, egui::Key::Enter, Modifiers::NONE), vec![]);
@@ -2811,30 +2864,28 @@ mod tests {
                 .contains("from Undo")
         );
         assert_eq!(h.state.listening, None);
+        h.frame(vec![]);
+        assert!(h.texts.iter().any(|t| t.contains("has no shortcut now")));
     }
 
     #[test]
     fn backspace_clears_a_shortcut_and_escape_keeps_it() {
         let mut h = Harness::new();
-        h.open(Section::Shortcuts);
-        let buttons = shortcut_buttons(h.control(0));
-        let undo = Command::ALL
-            .iter()
-            .position(|c| *c == Command::Undo)
-            .unwrap();
-        h.click(buttons[undo].center());
+        h.open(Section::Toolbar);
+        let undo = toolbar_key(&h, Command::Undo);
+        h.click(undo.center());
         assert_eq!(
             press_key(&mut h, egui::Key::Escape, Modifiers::NONE),
             vec![]
         );
         assert_eq!(h.state.listening, None);
-        h.click(buttons[undo].center());
+        h.click(undo.center());
         assert_eq!(
             press_key(&mut h, egui::Key::Backspace, Modifiers::NONE),
             vec![SettingsAction::SetShortcut(Command::Undo, None)]
         );
         // Ctrl+C reaches egui as a copy event.
-        h.click(buttons[undo].center());
+        h.click(undo.center());
         assert_eq!(
             h.frame(vec![Event::Copy]),
             vec![SettingsAction::SetShortcut(
@@ -2842,6 +2893,45 @@ mod tests {
                 Some(KeyCombo::ctrl(egui::Key::C))
             )]
         );
+    }
+
+    #[test]
+    fn other_shortcuts_sit_next_to_what_they_do() {
+        let row_of = |section, title| {
+            rows(section, &model())
+                .iter()
+                .position(|r| r.title == title)
+                .unwrap()
+        };
+        let cases = [
+            (
+                Section::Capture,
+                "Mode keys",
+                1,
+                Command::Mode(CaptureMode::Screen),
+            ),
+            (Section::Drawing, "Delete drawing", 0, Command::Delete),
+            (Section::Saving, "Keys", 1, Command::SaveAs),
+        ];
+        for (section, title, cell, command) in cases {
+            let mut h = Harness::new();
+            h.open(section);
+            let control = h.control(row_of(section, title));
+            let count = match &rows(section, &h.model)[row_of(section, title)].control {
+                Control::Keys(entries, _) => entries.len(),
+                _ => panic!("{title} has no keys"),
+            };
+            let (_, pill) = key_cells(control, count)[cell];
+            h.click(pill.center());
+            assert_eq!(
+                press_key(&mut h, egui::Key::F5, Modifiers::NONE),
+                vec![SettingsAction::SetShortcut(
+                    command,
+                    Some(KeyCombo::plain(egui::Key::F5))
+                )],
+                "{title}"
+            );
+        }
     }
 
     #[test]
