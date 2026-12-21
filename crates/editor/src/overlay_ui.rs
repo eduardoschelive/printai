@@ -1088,8 +1088,8 @@ fn paint(
     }
     let recording = desk.recording().copied();
     let recording_here = recording.is_some_and(|r| r.monitor == view.monitor);
-    // The Record button pulses while recording.
-    animating |= recording.is_some_and(|r| !r.paused);
+    // The Record button pulses and the time runs while recording, at the
+    // pace of the app's recording tick: no frames asked for here.
 
     // Opening / closing envelope. A toast holds the overlay before it fades.
     let opened_at = *state.opened_at.get_or_insert(now);
@@ -3226,6 +3226,22 @@ mod tests {
             paused,
             elapsed: std::time::Duration::from_secs(secs),
         }));
+    }
+
+    #[test]
+    fn a_recording_leaves_the_pace_of_frames_to_the_app() {
+        // The app redraws on its recording tick; asking egui for every frame
+        // as well kept a screen-sized overlay painting nonstop over what is
+        // recorded, and the time lagged behind.
+        let mut h = Harness::new();
+        select(&mut h);
+        record(&mut h, false, 3);
+        h.frame(vec![]);
+        // Once the frame has turned red.
+        let t = h.time;
+        h.frame_at(t + 2.0, vec![]);
+        h.frame_at(t + 4.0, vec![]);
+        assert!(!h.repaint_requested);
     }
 
     #[test]
