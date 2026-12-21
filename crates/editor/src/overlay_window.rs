@@ -207,8 +207,9 @@ impl OverlayWindow {
 
     /// Hides the window and frees the capture textures.
     pub fn hide(&mut self) {
-        self.set_click_through(false);
+        // Hidden first: changing how it takes clicks redraws a shown window.
         self.gl.window().set_visible(false);
+        self.set_click_through(false);
         self.visible = false;
         self.capture = None;
         self.state = OverlayState::default();
