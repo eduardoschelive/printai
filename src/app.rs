@@ -413,7 +413,10 @@ impl App {
             elapsed: session.recorded(now),
         };
         let monitor = active.monitor;
+        let before = self.desk.revision();
         self.desk.set_recording(Some(status));
+        // A paused recording stands still: drawn again only when it changes.
+        let redraw = !status.paused || self.desk.revision() != before;
         if let Some(overlay) = self.overlays.get_mut(monitor) {
             if let Some(text) = notice {
                 overlay.notify(text);
@@ -421,7 +424,9 @@ impl App {
             let through = platform::cursor_position()
                 .is_some_and(|cursor| overlay.clicks_through_at(&self.desk, cursor));
             overlay.set_click_through(through);
-            overlay.request_redraw();
+            if redraw {
+                overlay.request_redraw();
+            }
         }
     }
 
