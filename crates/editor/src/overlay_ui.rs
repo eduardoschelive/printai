@@ -1077,14 +1077,27 @@ fn paint(
     let mode = desk.mode();
     let mut animating = false;
 
-    // Saving a recording: nothing but the message, until the overlay closes.
-    if let Some(text) = state.hold
-        && !state.is_closing()
-    {
+    // Saving a recording: nothing but the message, and on closing only the
+    // message that replaces it, already in place, fading away.
+    if let Some(text) = state.hold {
+        let (text, alpha, animating) = match state.closing.as_mut() {
+            Some(closing) => {
+                let start = *closing.start.get_or_insert(now);
+                let hold = if closing.toast.is_some() {
+                    TOAST_HOLD
+                } else {
+                    0.0
+                };
+                let close = progress(start + f64::from(hold), now, CLOSE_TIME);
+                closing.finished = close >= 1.0;
+                (closing.toast.unwrap_or(text), 1.0 - close, close < 1.0)
+            }
+            None => (text, 1.0, false),
+        };
         if desk.toolbar_monitor() == Some(view.monitor) {
-            paint_toast(painter, screen, view, text, 1.0, false);
+            paint_toast(painter, screen, view, text, alpha, false);
         }
-        return false;
+        return animating;
     }
     let recording = desk.recording().copied();
     let recording_here = recording.is_some_and(|r| r.monitor == view.monitor);
@@ -3259,6 +3272,24 @@ mod tests {
         assert!(h.desk.annotations().is_drawing());
         assert!(h.texts.iter().any(|t| t == "0:03"), "{:?}", h.texts);
         assert!(h.texts.iter().any(|t| t == RECORDING_HINT), "{:?}", h.texts);
+    }
+
+    #[test]
+    fn a_saved_recording_closes_on_its_message_alone() {
+        let mut h = Harness::new();
+        select(&mut h);
+        record(&mut h, true, 3);
+        h.frame(vec![]);
+        h.state.hold("Saving…");
+        h.frame(vec![]);
+        assert_eq!(h.texts, ["Saving…"]);
+        // Saved: the message changes, and nothing else comes back.
+        h.state.begin_close_with(false, Some("Copied"));
+        let t = h.time;
+        for dt in [0.0, 0.05, 0.3] {
+            h.frame_at(t + dt, vec![]);
+            assert_eq!(h.texts, ["Copied"], "at {dt}");
+        }
     }
 
     #[test]
