@@ -1256,7 +1256,8 @@ fn paint(
 
     if mode == CaptureMode::Area
         && desk.label_monitor() == Some(view.monitor)
-        && !desk.annotations().is_drawing()
+        // While recording it is the time, kept in place.
+        && (recording.is_some() || !desk.annotations().is_drawing())
         && let Some(rect) = desk.current_rect()
     {
         let size = DeskRect::covering(rect);
@@ -1525,7 +1526,7 @@ fn paint(
     }
 
     // Hint fades in whenever its text changes.
-    if controls_here && desk.show_hints() && !desk.is_busy() {
+    if controls_here && desk.show_hints() && (recording.is_some() || !desk.is_busy()) {
         let text = if recording.is_some() {
             RECORDING_HINT
         } else {
@@ -3242,6 +3243,22 @@ mod tests {
         h.frame_at(t + 2.0, vec![]);
         h.frame_at(t + 4.0, vec![]);
         assert!(!h.repaint_requested);
+    }
+
+    #[test]
+    fn the_time_stays_while_drawing_on_a_recording() {
+        let mut h = Harness::new();
+        select(&mut h);
+        record(&mut h, false, 3);
+        h.frame(vec![key(Key::R)]);
+        h.frame(vec![
+            moved(20., 70.),
+            button(20., 70., PointerButton::Primary, true),
+        ]);
+        h.frame(vec![moved(30., 80.)]);
+        assert!(h.desk.annotations().is_drawing());
+        assert!(h.texts.iter().any(|t| t == "0:03"), "{:?}", h.texts);
+        assert!(h.texts.iter().any(|t| t == RECORDING_HINT), "{:?}", h.texts);
     }
 
     #[test]
