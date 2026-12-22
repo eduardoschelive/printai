@@ -480,6 +480,7 @@ fn capture_scene(desktop: &Canvas, font: Option<&[u8]>, shot: Shot) -> Result<Ca
             monitor: 0,
             paused,
             elapsed: std::time::Duration::from_secs(7),
+            format: printai_editor::recording::compose::OutputFormat::Gif,
         }));
         desk.set_tool(Tool::Move);
     }
@@ -556,10 +557,10 @@ fn click(
     frame(r, 0.05, vec![button(false)]);
 }
 
-/// The bar and the area's bottom, where recording shows.
+/// The recording bar and the area's bottom.
 fn bar_crop() -> [usize; 4] {
     let screen = Rect::from_min_size(Pos2::ZERO, SCREEN);
-    let bar = edit_bar(selection(), screen, &Toolbar::default());
+    let bar = printai_editor::edit_bar::recording_bar(selection(), screen, &Toolbar::default());
     let area = bar.panel.expand2(vec2(24.0, 18.0)).intersect(screen);
     let at = |v: f32| (v * PPP).round().max(0.0) as usize;
     [

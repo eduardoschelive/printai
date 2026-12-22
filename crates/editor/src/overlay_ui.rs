@@ -10,12 +10,13 @@ use crate::annotation::{
 };
 use crate::desktop::{DeskRect, Desktop, Handle};
 use crate::edit_bar::{
-    BarButton, EditBar, Popover, PopoverLayout, edit_bar, popover_layout, tooltip,
+    BarButton, EditBar, Popover, PopoverLayout, edit_bar, popover_layout, recording_bar, tooltip,
 };
 use crate::fonts::TEXT_FAMILY;
 use crate::keys::{Command, Keymap};
 use crate::options::EnterAction;
 use crate::picker::{self, Hsv};
+use crate::recording::compose::OutputFormat;
 use egui::epaint::{RectShape, Shadow};
 use egui::{
     Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Key, Painter, PointerButton, Pos2, Rect,
@@ -121,6 +122,8 @@ pub enum OverlayOutcome {
     ModeChanged(CaptureMode),
     /// The Record button or key: start, pause or resume a recording.
     Record,
+    /// The recording's switch: make it this, not what the settings say.
+    RecordFormat(OutputFormat),
 }
 
 /// What one overlay frame shows.
@@ -730,12 +733,13 @@ fn bar_here(desk: &Desktop, map: Mapping, view: &OverlayView) -> Option<EditBar>
     if desk.is_dragging() || desk.toolbar_monitor() != Some(view.monitor) {
         return None;
     }
-    let sel = map.rect_to_local(desk.selection()?);
-    Some(edit_bar(
-        sel.intersect(map.screen),
-        map.screen,
-        desk.toolbar(),
-    ))
+    let sel = map.rect_to_local(desk.selection()?).intersect(map.screen);
+    let lay_out = if desk.recording().is_some() {
+        recording_bar
+    } else {
+        edit_bar
+    };
+    Some(lay_out(sel, map.screen, desk.toolbar()))
 }
 
 fn finish(desk: &Desktop, action: Action) -> Option<OverlayOutcome> {
@@ -1049,6 +1053,12 @@ fn press_bar_button(
         BarButton::Cancel => return cancel(state, desk, now),
         BarButton::Save => return finish(desk, Action::Save),
         BarButton::Copy => return finish(desk, Action::Copy),
+        BarButton::Format(format) => {
+            return desk
+                .recording()
+                .filter(|r| r.format != format)
+                .map(|_| OverlayOutcome::RecordFormat(format));
+        }
     }
     None
 }
@@ -2230,6 +2240,23 @@ fn paint_edit_bar(
         );
     }
 
+    // The GIF | MP4 switch: a track with the format in use lit.
+    if let (Some(rec), Some(gif), Some(mp4)) = (
+        bv.desk.recording(),
+        bar.rect(BarButton::Format(OutputFormat::Gif)),
+        bar.rect(BarButton::Format(OutputFormat::Mp4)),
+    ) {
+        let track = grow(gif.union(mp4));
+        painter.rect_filled(
+            track,
+            BUTTON_RADIUS,
+            Color32::from_white_alpha(16).gamma_multiply(alpha),
+        );
+        if let Some(lit) = bar.rect(BarButton::Format(rec.format)).map(grow) {
+            painter.rect_filled(lit, BUTTON_RADIUS, ACCENT.gamma_multiply(0.55 * alpha));
+        }
+    }
+
     let annotations = bv.desk.annotations();
     for (i, (button, rect)) in bar.buttons.iter().enumerate() {
         let rect = grow(*rect);
@@ -2258,7 +2285,17 @@ fn paint_edit_bar(
         let icon = Rect::from_center_size(rect.center(), vec2(ICON, ICON) * scale);
         // The Record button shows what a click does: pause while recording,
         // record (resume) otherwise.
-        if *button == BarButton::Record && recording.is_some_and(|r| !r.paused) {
+        if let BarButton::Format(format) = button {
+            let lit = recording.is_some_and(|r| r.format == *format);
+            let color = if lit { Color32::WHITE } else { TEXT };
+            painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                button.name(),
+                FontId::proportional(12.5 * scale),
+                color.gamma_multiply(alpha),
+            );
+        } else if *button == BarButton::Record && recording.is_some_and(|r| !r.paused) {
             for dx in [-2.6, 2.6] {
                 let bar = Rect::from_center_size(
                     icon.center() + vec2(dx * scale, 0.0),
@@ -2420,6 +2457,8 @@ pub(crate) fn paint_bar_icon(
             painter.line_segment([at(4.5, 7.5), at(9.5, 7.5)], Stroke::new(1.3, color));
             painter.line_segment([at(4.5, 10.0), at(8.0, 10.0)], Stroke::new(1.3, color));
         }
+        // Words, not icons: drawn with the bar.
+        BarButton::Format(_) => {}
     }
 }
 
@@ -2881,6 +2920,15 @@ mod tests {
             .center()
     }
 
+    /// The same, on the bar a recording shows.
+    fn recording_bar_button(button: BarButton) -> Pos2 {
+        let sel = Rect::from_min_max(pos2(10., 60.), pos2(50., 90.));
+        recording_bar(sel, screen(), &Toolbar::default())
+            .rect(button)
+            .unwrap()
+            .center()
+    }
+
     #[test]
     fn corner_brackets_hug_each_corner_and_shrink_on_small_selections() {
         let rect = Rect::from_min_max(pos2(100., 100.), pos2(400., 300.));
@@ -3244,6 +3292,7 @@ mod tests {
             monitor: 0,
             paused,
             elapsed: std::time::Duration::from_secs(secs),
+            format: OutputFormat::Gif,
         }));
     }
 
@@ -3316,26 +3365,47 @@ mod tests {
     fn the_record_button_says_what_a_click_does() {
         let mut h = Harness::new();
         select(&mut h);
-        let r = bar_button(BarButton::Record);
-        let tip = |h: &mut Harness| {
+        let tip = |h: &mut Harness, r: Pos2| {
             let t = h.time;
             h.frame_at(t + 0.05, vec![moved(r.x, r.y)]);
             h.frame_at(t + 1.0, vec![]);
             h.texts.iter().find(|t| t.contains("Ctrl+R")).cloned()
         };
-        assert_eq!(tip(&mut h).as_deref(), Some("Record  Ctrl+R"));
+        let r = bar_button(BarButton::Record);
+        assert_eq!(tip(&mut h, r).as_deref(), Some("Record  Ctrl+R"));
+        let r = recording_bar_button(BarButton::Record);
         record(&mut h, false, 1);
         h.frame(vec![moved(0., 0.)]);
-        assert_eq!(tip(&mut h).as_deref(), Some("Pause  Ctrl+R"));
+        assert_eq!(tip(&mut h, r).as_deref(), Some("Pause  Ctrl+R"));
         record(&mut h, true, 1);
         h.frame(vec![moved(0., 0.)]);
-        assert_eq!(tip(&mut h).as_deref(), Some("Resume  Ctrl+R"));
+        assert_eq!(tip(&mut h, r).as_deref(), Some("Resume  Ctrl+R"));
+    }
+
+    #[test]
+    fn the_bar_switches_a_recording_between_gif_and_mp4() {
+        let mut h = Harness::new();
+        select(&mut h);
+        h.frame(vec![]);
+        assert!(!h.texts.iter().any(|t| t == "GIF"), "only while recording");
+        record(&mut h, false, 1);
+        h.frame(vec![]);
+        assert!(h.texts.iter().any(|t| t == "GIF"), "{:?}", h.texts);
+        assert!(h.texts.iter().any(|t| t == "MP4"), "{:?}", h.texts);
+        let mp4 = recording_bar_button(BarButton::Format(OutputFormat::Mp4));
+        assert_eq!(
+            h.frame(click(mp4.x, mp4.y)),
+            Some(OverlayOutcome::RecordFormat(OutputFormat::Mp4))
+        );
+        // The one in use already: nothing to do.
+        let gif = recording_bar_button(BarButton::Format(OutputFormat::Gif));
+        assert_eq!(h.frame(click(gif.x, gif.y)), None);
     }
 
     #[test]
     fn save_and_copy_finish_a_recording_without_a_pause() {
-        let c = bar_button(BarButton::Copy);
-        let s = bar_button(BarButton::Save);
+        let c = recording_bar_button(BarButton::Copy);
+        let s = recording_bar_button(BarButton::Save);
         for paused in [false, true] {
             let mut h = Harness::new();
             select(&mut h);
@@ -3421,6 +3491,7 @@ mod tests {
                 monitor,
                 paused: false,
                 elapsed: std::time::Duration::from_secs(1),
+                format: OutputFormat::Gif,
             }));
             // The other monitor's view of a recording on this one.
             let mut other = Harness::on(1 - monitor, CaptureMode::Area);

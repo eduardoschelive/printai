@@ -59,6 +59,28 @@ struct ActiveRecording {
     temp: PathBuf,
     /// The drawings last handed to the session, by `Desktop::revision`.
     revision: u64,
+    /// GIF or MP4 as picked on the bar for this recording; else the
+    /// settings decide.
+    picked: Option<OutputFormat>,
+}
+
+/// How the recording looks to the overlay now: where, whether paused, how
+/// long, and what Save and Copy would make of it.
+fn recording_status(
+    monitor: usize,
+    picked: Option<OutputFormat>,
+    session: &RecordingSession,
+    config: &Config,
+    now: Instant,
+) -> Recording {
+    let elapsed = session.recorded(now);
+    Recording {
+        monitor,
+        paused: session.is_paused(),
+        elapsed,
+        format: picked
+            .unwrap_or_else(|| choose_format(config.record_format, elapsed, config.gif_limit)),
+    }
 }
 
 /// How often the app checks on a recording: the timer, the drawings,
@@ -318,11 +340,8 @@ impl App {
                 return; // Being saved.
             };
             session.toggle_pause(now);
-            let status = Recording {
-                monitor: active.monitor,
-                paused: session.is_paused(),
-                elapsed: session.recorded(now),
-            };
+            let status =
+                recording_status(active.monitor, active.picked, session, &self.config, now);
             self.desk.set_recording(Some(status));
             self.redraw_overlays();
             return;
@@ -355,6 +374,7 @@ impl App {
                     monitor,
                     temp,
                     revision: u64::MAX,
+                    picked: None,
                 });
                 // The move tool lets clicks through to what is recorded.
                 self.desk.set_tool(printai_editor::annotation::Tool::Move);
@@ -362,6 +382,11 @@ impl App {
                     monitor,
                     paused: false,
                     elapsed: Duration::ZERO,
+                    format: choose_format(
+                        self.config.record_format,
+                        Duration::ZERO,
+                        self.config.gif_limit,
+                    ),
                 }));
                 self.redraw_overlays();
             }
@@ -371,6 +396,25 @@ impl App {
                     overlay.notify("Couldn't start recording");
                 }
             }
+        }
+    }
+
+    /// The bar's GIF | MP4 switch: this recording becomes `format`.
+    fn pick_record_format(&mut self, format: OutputFormat) {
+        let Some(active) = self.recording.as_mut() else {
+            return;
+        };
+        active.picked = Some(format);
+        if let Some(session) = active.session.as_ref() {
+            let status = recording_status(
+                active.monitor,
+                active.picked,
+                session,
+                &self.config,
+                Instant::now(),
+            );
+            self.desk.set_recording(Some(status));
+            self.redraw_overlays();
         }
     }
 
@@ -407,11 +451,7 @@ impl App {
                 Some("Recording stopped")
             }
         };
-        let status = Recording {
-            monitor: active.monitor,
-            paused: session.is_paused(),
-            elapsed: session.recorded(now),
-        };
+        let status = recording_status(active.monitor, active.picked, session, &self.config, now);
         let monitor = active.monitor;
         let before = self.desk.revision();
         self.desk.set_recording(Some(status));
@@ -445,7 +485,7 @@ impl App {
         let Some(session) = active.session.take() else {
             return;
         };
-        let monitor = active.monitor;
+        let (monitor, picked) = (active.monitor, active.picked);
         // Enter does what the user set; "both" is a save that also copies.
         let (action, copy) = match (action, self.config.enter_action) {
             (Action::Enter, EnterAction::Copy) => (Action::Copy, true),
@@ -471,6 +511,7 @@ impl App {
         let job = SaveJob {
             action,
             copy,
+            picked,
             setting: self.config.record_format,
             gif_limit: self.config.gif_limit,
             save_dir: save_folder(&self.config),
@@ -1118,6 +1159,8 @@ struct SaveJob {
     action: Action,
     /// Also put the file on the clipboard.
     copy: bool,
+    /// The format picked on the bar, over `setting`.
+    picked: Option<OutputFormat>,
     setting: printai_editor::options::RecordFormat,
     gif_limit: u32,
     save_dir: Option<PathBuf>,
@@ -1128,7 +1171,9 @@ struct SaveJob {
 /// save folder, a Save As path, or the clips folder for Copy. `None` when
 /// the Save As dialog was closed.
 fn save_recording(reader: &FrameReader, job: &SaveJob) -> Result<Option<Action>, String> {
-    let format = choose_format(job.setting, reader.duration(), job.gif_limit);
+    let format = job
+        .picked
+        .unwrap_or_else(|| choose_format(job.setting, reader.duration(), job.gif_limit));
     let ext = match format {
         OutputFormat::Gif => "gif",
         OutputFormat::Mp4 => "mp4",
@@ -1287,6 +1332,7 @@ impl ApplicationHandler<AppEvent> for App {
                 self.close_selection(None, None);
             }
             Some(OverlayOutcome::Record) => self.on_record(),
+            Some(OverlayOutcome::RecordFormat(format)) => self.pick_record_format(format),
             None => {}
         }
     }

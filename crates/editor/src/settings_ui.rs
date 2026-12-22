@@ -1404,7 +1404,7 @@ fn button_command(button: BarButton) -> Option<Command> {
         BarButton::Save => Some(Command::Save),
         BarButton::Copy => Some(Command::Copy),
         BarButton::Record => Some(Command::Record),
-        BarButton::Color | BarButton::Width | BarButton::Cancel => None,
+        BarButton::Color | BarButton::Width | BarButton::Cancel | BarButton::Format(_) => None,
     }
 }
 

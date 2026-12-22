@@ -5,6 +5,7 @@
 pub use crate::annotation::Tool;
 use crate::keys::{Command, Keymap};
 use crate::options::EnterAction;
+use crate::recording::compose::OutputFormat;
 use egui::{Pos2, Rect, pos2, vec2};
 
 /// Button size, in points.
@@ -13,6 +14,8 @@ const GAP: f32 = 4.0;
 const SEPARATOR: f32 = 14.0;
 const PADDING: f32 = 5.0;
 const MARGIN: f32 = 10.0;
+/// Each half of the GIF | MP4 switch: wide enough for the word.
+const FORMAT_WIDTH: f32 = 44.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BarButton {
@@ -26,6 +29,9 @@ pub enum BarButton {
     Cancel,
     Save,
     Copy,
+    /// One half of the switch a recording shows: what Save and Copy make
+    /// of it.
+    Format(OutputFormat),
 }
 
 impl BarButton {
@@ -58,6 +64,8 @@ impl BarButton {
             Self::Cancel => "Cancel",
             Self::Save => "Save",
             Self::Copy => "Copy",
+            Self::Format(OutputFormat::Gif) => "GIF",
+            Self::Format(OutputFormat::Mp4) => "MP4",
         }
     }
 
@@ -73,6 +81,8 @@ impl BarButton {
             Self::Cancel => "cancel",
             Self::Save => "save",
             Self::Copy => "copy",
+            Self::Format(OutputFormat::Gif) => "gif",
+            Self::Format(OutputFormat::Mp4) => "mp4",
         }
     }
 
@@ -88,6 +98,14 @@ impl BarButton {
             Self::Color | Self::Width => 2,
             Self::Undo | Self::Redo => 3,
             Self::Record | Self::Cancel | Self::Save | Self::Copy => 4,
+            Self::Format(_) => 5,
+        }
+    }
+
+    fn width(self) -> f32 {
+        match self {
+            Self::Format(_) => FORMAT_WIDTH,
+            _ => BUTTON,
         }
     }
 }
@@ -201,18 +219,47 @@ impl EditBar {
 
 /// Lays the bar out right-aligned below the selection `sel`; above it when
 /// there is no room below; inside its bottom edge when neither fits. Always
-/// kept on `screen`. It holds the buttons `toolbar` shows, then Cancel,
-/// Save and Copy.
+/// kept on `screen`. It holds the buttons `toolbar` shows, then Record,
+/// Cancel, Save and Copy.
 pub fn edit_bar(sel: Rect, screen: Rect, toolbar: &Toolbar) -> EditBar {
-    let order: Vec<BarButton> = toolbar.shown().chain(BarButton::ACTIONS).collect();
-    let breaks = order
-        .windows(2)
-        .filter(|w| w[0].kind() != w[1].kind())
-        .count();
-    let count = order.len();
-    let width = count as f32 * BUTTON
-        + (count - 1 - breaks) as f32 * GAP
-        + breaks as f32 * SEPARATOR
+    lay_out(
+        toolbar.shown().chain(BarButton::ACTIONS).collect(),
+        sel,
+        screen,
+    )
+}
+
+/// The bar while recording: the same, with the GIF | MP4 switch first, so
+/// that none of the other buttons moves when a recording starts.
+pub fn recording_bar(sel: Rect, screen: Rect, toolbar: &Toolbar) -> EditBar {
+    let switch = [
+        BarButton::Format(OutputFormat::Gif),
+        BarButton::Format(OutputFormat::Mp4),
+    ];
+    let order = switch
+        .into_iter()
+        .chain(toolbar.shown())
+        .chain(BarButton::ACTIONS)
+        .collect();
+    lay_out(order, sel, screen)
+}
+
+/// The room left of `button` after `previous`: a separator between kinds,
+/// nothing inside the format switch, else a gap.
+fn space_before(previous: BarButton, button: BarButton) -> f32 {
+    match (previous, button) {
+        (BarButton::Format(_), BarButton::Format(_)) => 0.0,
+        _ if previous.kind() != button.kind() => SEPARATOR,
+        _ => GAP,
+    }
+}
+
+fn lay_out(order: Vec<BarButton>, sel: Rect, screen: Rect) -> EditBar {
+    let width = order.iter().map(|b| b.width()).sum::<f32>()
+        + order
+            .windows(2)
+            .map(|w| space_before(w[0], w[1]))
+            .sum::<f32>()
         + 2.0 * PADDING;
     let height = BUTTON + 2.0 * PADDING;
 
@@ -230,19 +277,22 @@ pub fn edit_bar(sel: Rect, screen: Rect, toolbar: &Toolbar) -> EditBar {
         .clamp(screen.min.x + width, screen.max.x.max(screen.min.x + width));
     let panel = Rect::from_min_size(pos2(right - width, top), vec2(width, height));
 
-    let mut buttons = Vec::with_capacity(count);
-    let mut separators = Vec::with_capacity(breaks);
+    let mut buttons = Vec::with_capacity(order.len());
+    let mut separators = Vec::new();
     let mut x = panel.min.x + PADDING;
     for (i, button) in order.iter().enumerate() {
-        if i > 0 && order[i - 1].kind() != button.kind() {
-            separators.push(x - GAP + SEPARATOR / 2.0);
-            x += SEPARATOR - GAP;
+        if i > 0 {
+            let space = space_before(order[i - 1], *button);
+            if order[i - 1].kind() != button.kind() {
+                separators.push(x + space / 2.0);
+            }
+            x += space;
         }
         buttons.push((
             *button,
-            Rect::from_min_size(pos2(x, top + PADDING), vec2(BUTTON, BUTTON)),
+            Rect::from_min_size(pos2(x, top + PADDING), vec2(button.width(), BUTTON)),
         ));
-        x += BUTTON + GAP;
+        x += button.width();
     }
     EditBar {
         panel,
@@ -384,7 +434,7 @@ pub fn tooltip(button: BarButton, enter: EnterAction, keys: &Keymap) -> String {
         BarButton::Save => Some(Command::Save),
         BarButton::Copy => Some(Command::Copy),
         BarButton::Record => Some(Command::Record),
-        BarButton::Color | BarButton::Width | BarButton::Cancel => None,
+        BarButton::Color | BarButton::Width | BarButton::Cancel | BarButton::Format(_) => None,
     };
     let mut keys: Vec<String> = command
         .and_then(|c| keys.combo(c))
@@ -411,7 +461,11 @@ pub fn tooltip(button: BarButton, enter: EnterAction, keys: &Keymap) -> String {
         BarButton::Tool(Tool::Step) => "  (numbered, with an explanation)",
         _ => "",
     };
-    let name = button.name();
+    let name = match button {
+        BarButton::Format(OutputFormat::Gif) => "Save and Copy make a GIF",
+        BarButton::Format(OutputFormat::Mp4) => "Save and Copy make an MP4",
+        _ => button.name(),
+    };
     if keys.is_empty() {
         format!("{name}{hint}")
     } else {
@@ -506,6 +560,35 @@ mod tests {
         assert_eq!(healed.items()[1], (BarButton::Tool(Tool::Move), false));
         assert_eq!(healed.items().len(), BarButton::ARRANGEABLE.len());
         assert!(healed.shows(BarButton::Tool(Tool::Step)));
+    }
+
+    #[test]
+    fn a_recording_bar_offers_gif_or_mp4_first_and_moves_nothing() {
+        let sel = Rect::from_min_max(pos2(400., 200.), pos2(1400., 700.));
+        let plain = edit_bar(sel, screen(), &Toolbar::default());
+        let bar = recording_bar(sel, screen(), &Toolbar::default());
+        assert_eq!(
+            bar.buttons[..2].iter().map(|(b, _)| *b).collect::<Vec<_>>(),
+            [
+                BarButton::Format(OutputFormat::Gif),
+                BarButton::Format(OutputFormat::Mp4)
+            ]
+        );
+        // Every other button stays where it was when recording started.
+        assert_eq!(bar.buttons[2..], plain.buttons[..]);
+        let gif = bar.rect(BarButton::Format(OutputFormat::Gif)).unwrap();
+        let mp4 = bar.rect(BarButton::Format(OutputFormat::Mp4)).unwrap();
+        assert!(gif.width() > BUTTON, "room for the word");
+        assert!((mp4.min.x - gif.max.x).abs() < 0.01, "one switch");
+        assert_eq!(bar.separators.len(), plain.separators.len() + 1);
+        assert!(bar.panel.width() > plain.panel.width());
+        assert!((bar.panel.max.x - sel.max.x).abs() < 0.01);
+        assert!(
+            !plain
+                .buttons
+                .iter()
+                .any(|(b, _)| matches!(b, BarButton::Format(_)))
+        );
     }
 
     #[test]

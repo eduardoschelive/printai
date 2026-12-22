@@ -12,6 +12,7 @@ use crate::edit_bar::Toolbar;
 use crate::keys::Keymap;
 use crate::options::EnterAction;
 pub use crate::overlay_ui::CaptureMode;
+use crate::recording::compose::OutputFormat;
 use egui::{Pos2, Rect, Vec2, pos2};
 
 /// Drags narrower or shorter than this (in pixels) are accidental clicks.
@@ -32,12 +33,14 @@ pub enum Handle {
 }
 
 /// A recording in progress over the selection: on which monitor, whether
-/// it is paused, and how much has been recorded so far.
+/// it is paused, how much has been recorded so far, and what Save and Copy
+/// would make of it now.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Recording {
     pub monitor: usize,
     pub paused: bool,
     pub elapsed: std::time::Duration,
+    pub format: OutputFormat,
 }
 
 /// How the drawing under the pointer can be edited, for the hint shown
@@ -1540,6 +1543,7 @@ mod tests {
             monitor: 0,
             paused: false,
             elapsed: std::time::Duration::ZERO,
+            format: OutputFormat::Gif,
         }));
         // On the arrow: it moves.
         drag(&mut d, (200., 150.), (200., 180.));
@@ -1601,6 +1605,7 @@ mod tests {
             monitor: 0,
             paused: false,
             elapsed: std::time::Duration::ZERO,
+            format: OutputFormat::Gif,
         }));
         assert!(!d.nudge(egui::vec2(1.0, 0.0)));
         let mut d = desk(CaptureMode::Screen);
