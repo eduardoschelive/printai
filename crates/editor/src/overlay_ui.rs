@@ -1280,7 +1280,17 @@ fn paint(
     {
         let size = DeskRect::covering(rect);
         let controls_here = desk.controls_monitor() == view.monitor;
-        let avoid = controls_here.then(|| mode_bar_area(screen));
+        // The mode bar, or across the top where a recording's hint goes.
+        let avoid = match recording {
+            None => controls_here.then(|| mode_bar_area(screen)),
+            Some(_) => (controls_here && desk.show_hints()).then(|| {
+                let top = hint_top(screen, true);
+                Rect::from_min_max(
+                    pos2(screen.min.x, top),
+                    pos2(screen.max.x, top + HINT_HEIGHT),
+                )
+            }),
+        };
         let local = map.rect_to_local(rect);
         // While recording it tells the time instead, after a red dot (a
         // pause mark when paused).
@@ -1560,7 +1570,14 @@ fn paint(
         };
         let appear = progress(since, now, HINT_TIME);
         animating |= appear < 1.0;
-        paint_hint(painter, screen, view, text, drop, fade * appear);
+        paint_hint(
+            painter,
+            screen,
+            view,
+            text,
+            (drop, recording.is_some()),
+            fade * appear,
+        );
     }
 
     if let Some((text, alpha)) = toast {
@@ -1651,7 +1668,8 @@ fn size_label_rect(sel: Rect, size: Vec2, screen: Rect, avoid: Option<Rect>) -> 
         screen.min.x + 4.0,
         (screen.max.x - size.x - 4.0).max(screen.min.x),
     );
-    let above = Rect::from_min_size(pos2(left, sel.top() - 8.0 - size.y), size);
+    // Clear of the frame's corner brackets.
+    let above = Rect::from_min_size(pos2(left, sel.top() - 12.0 - size.y), size);
     let fits = above.top() >= screen.min.y + 4.0
         && !avoid.is_some_and(|r| r.expand(6.0).intersects(above));
     if fits {
@@ -2668,12 +2686,25 @@ fn paint_toast(
 }
 
 /// A small frosted pill under the mode bar explaining what to do next.
+/// Where the hint's top goes: under the mode bar, or in its place while
+/// recording (there is no mode to pick then).
+fn hint_top(screen: Rect, recording: bool) -> f32 {
+    if recording {
+        screen.min.y + MODE_BAR_TOP - BAR_PADDING
+    } else {
+        screen.min.y + MODE_BAR_TOP + BUTTON + BAR_PADDING + 10.0
+    }
+}
+
+/// The hint's height, padding included.
+const HINT_HEIGHT: f32 = 30.0;
+
 fn paint_hint(
     painter: &Painter,
     screen: Rect,
     view: &OverlayView,
     text: &str,
-    drop: Vec2,
+    (drop, recording): (Vec2, bool),
     fade: f32,
 ) {
     if fade <= 0.0 {
@@ -2684,7 +2715,7 @@ fn paint_hint(
         FontId::proportional(12.5),
         TEXT.gamma_multiply(fade),
     );
-    let top = screen.min.y + MODE_BAR_TOP + BUTTON + BAR_PADDING + 10.0;
+    let top = hint_top(screen, recording);
     let size = galley.size() + vec2(26.0, 12.0);
     let pill =
         Rect::from_min_size(pos2(screen.center().x - size.x / 2.0, top), size).translate(drop);
@@ -2977,7 +3008,8 @@ mod tests {
         let size = vec2(80., 22.);
         let sel = Rect::from_min_max(pos2(100., 200.), pos2(300., 300.));
         let label = size_label_rect(sel, size, screen(), None);
-        assert_eq!(label.left_bottom(), pos2(100., 192.));
+        // Clear of the corner brackets.
+        assert_eq!(label.left_bottom(), pos2(100., 188.));
         // Against the top of the screen: inside the corner instead.
         let top = Rect::from_min_max(pos2(100., 10.), pos2(300., 100.));
         let label = size_label_rect(top, size, screen(), None);
@@ -2987,6 +3019,22 @@ mod tests {
         let under = Rect::from_min_max(pos2(bar.center().x, bar.bottom() + 20.), pos2(500., 380.));
         let label = size_label_rect(under, size, screen(), Some(bar));
         assert!(under.contains_rect(label) && !label.intersects(bar));
+    }
+
+    #[test]
+    fn a_recording_hint_takes_the_mode_bar_row() {
+        let bar = mode_bar_area(screen());
+        let capturing = hint_top(screen(), false);
+        let recording = hint_top(screen(), true);
+        assert!(
+            capturing > mode_bar(screen())[0].1.bottom(),
+            "under the mode bar"
+        );
+        assert!(recording < capturing);
+        assert!(
+            (recording - bar.top()).abs() < 0.01,
+            "where the mode bar was"
+        );
     }
 
     #[test]
