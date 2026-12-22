@@ -1028,13 +1028,12 @@ fn cancel(state: &mut OverlayState, desk: &mut Desktop, now: f64) -> Option<Over
 }
 
 /// Whether a click at `p` (global pixels) should go to the app under the
-/// overlay: while recording with the move tool, inside the selection, and
-/// not on `bar` (the bar and its popover, global pixels).
+/// overlay: anywhere while recording but on `bar` (the bar and its
+/// popover, global pixels) and, with a drawing tool, on the selection.
 pub fn click_through(desk: &Desktop, bar: Option<Rect>, p: Pos2) -> bool {
-    desk.recording().is_some()
-        && desk.tool() == Tool::Move
-        && desk.selection().is_some_and(|sel| sel.contains(p))
-        && !bar.is_some_and(|b| b.contains(p))
+    let drawing_here =
+        desk.tool() != Tool::Move && desk.selection().is_some_and(|sel| sel.contains(p));
+    desk.recording().is_some() && !drawing_here && !bar.is_some_and(|b| b.contains(p))
 }
 
 fn press_bar_button(
@@ -1100,7 +1099,6 @@ fn paint(
         return animating;
     }
     let recording = desk.recording().copied();
-    let recording_here = recording.is_some_and(|r| r.monitor == view.monitor);
     // The Record button pulses and the time runs while recording, at the
     // pace of the app's recording tick: no frames asked for here.
 
@@ -1131,9 +1129,9 @@ fn paint(
     }
 
     // The frozen capture: identical to the screen, so it never fades. While
-    // recording this monitor the window stays clear and the live screen
-    // shows through.
-    if !recording_here {
+    // recording, every window stays clear and the live screens show
+    // through, undimmed: only the frame, the bar and the time are left.
+    if recording.is_none() {
         let view_uv = Rect::from_min_max(pos2(0.0, 0.0), view_uv_max(view).to_pos2());
         painter.image(view.capture.id(), screen, view_uv, Color32::WHITE);
     }
@@ -1149,7 +1147,9 @@ fn paint(
             } else {
                 Rect::NOTHING
             };
-            paint_dim(painter, screen, cut, fade);
+            if recording.is_none() {
+                paint_dim(painter, screen, cut, fade);
+            }
             if let Some(rect) = highlight
                 && hole.is_positive()
             {
@@ -1159,7 +1159,9 @@ fn paint(
         CaptureMode::Screen | CaptureMode::AllScreens => {
             // Each monitor cross-fades between dimmed and lit, frame included.
             let lit = desk.lit(view.monitor, now);
-            paint_dim(painter, screen, Rect::NOTHING, fade * (1.0 - lit));
+            if recording.is_none() {
+                paint_dim(painter, screen, Rect::NOTHING, fade * (1.0 - lit));
+            }
             paint_frame(painter, screen, fade * lit, recording.is_some());
         }
     }
@@ -1360,7 +1362,8 @@ fn paint(
     pill.set(target_pill, now, SWITCH_TIME);
     animating |= pill.is_animating(now);
     let pill_rect = pill.value(now).translate(drop);
-    if controls_here {
+    // No other mode to pick while recording.
+    if controls_here && recording.is_none() {
         paint_mode_bar(
             ctx,
             painter,
@@ -2694,6 +2697,8 @@ mod tests {
         repaint_requested: bool,
         /// The texts drawn in the last frame.
         texts: Vec<String>,
+        /// The colors rectangles were filled with in the last frame.
+        fills: Vec<egui::Color32>,
     }
 
     fn monitors() -> Vec<Rect> {
@@ -2732,6 +2737,7 @@ mod tests {
                 time: 0.0,
                 repaint_requested: false,
                 texts: Vec::new(),
+                fills: Vec::new(),
             }
         }
 
@@ -2792,6 +2798,14 @@ mod tests {
                 .filter_map(|clipped| match &clipped.shape {
                     egui::Shape::Rect(rect) => rect.brush.as_ref().map(|b| b.fill_texture_id),
                     egui::Shape::Mesh(mesh) => Some(mesh.texture_id),
+                    _ => None,
+                })
+                .collect();
+            self.fills = output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Rect(rect) => Some(rect.fill),
                     _ => None,
                 })
                 .collect();
@@ -3368,18 +3382,52 @@ mod tests {
     }
 
     #[test]
-    fn clicks_pass_through_only_inside_the_area_with_move() {
+    fn a_recording_lets_clicks_through_but_on_the_bar_and_drawings() {
         let mut h = Harness::new();
         select(&mut h);
         let inside = pos2(60.0, 150.0);
+        let outside = pos2(500.0, 500.0);
         assert!(!click_through(&h.desk, None, inside), "not recording");
+        assert!(!click_through(&h.desk, None, outside), "not recording");
         record(&mut h, false, 1);
         assert!(click_through(&h.desk, None, inside));
-        assert!(!click_through(&h.desk, None, pos2(500.0, 500.0)), "outside");
+        assert!(click_through(&h.desk, None, outside));
         let bar = Rect::from_center_size(inside, vec2(40.0, 40.0));
         assert!(!click_through(&h.desk, Some(bar), inside), "over the bar");
         h.desk.set_tool(Tool::Rect);
         assert!(!click_through(&h.desk, None, inside), "drawing");
+        assert!(click_through(&h.desk, None, outside), "nothing to draw on");
+    }
+
+    #[test]
+    fn a_recording_leaves_every_screen_live() {
+        // The monitor recorded and another one: no frozen capture, no dim,
+        // no mode bar.
+        for monitor in [0, 1] {
+            let mut h = Harness::on(monitor, CaptureMode::Area);
+            select(&mut h);
+            let t = h.time;
+            h.frame_at(t + 1.0, vec![]);
+            assert!(h.fills.contains(&DIM), "dimmed while selecting");
+            if h.desk.controls_monitor() == monitor {
+                assert!(h.texts.iter().any(|t| t == "Screen"), "{:?}", h.texts);
+            }
+            h.desk.set_recording(Some(Recording {
+                monitor,
+                paused: false,
+                elapsed: std::time::Duration::from_secs(1),
+            }));
+            // The other monitor's view of a recording on this one.
+            let mut other = Harness::on(1 - monitor, CaptureMode::Area);
+            other.desk = h.desk.clone();
+            for h in [&mut h, &mut other] {
+                h.frame_at(t + 2.0, vec![]);
+                let capture = h.texture.id();
+                assert!(!h.textures.contains(&capture), "monitor {}", h.monitor);
+                assert!(!h.fills.contains(&DIM), "monitor {}", h.monitor);
+                assert!(!h.texts.iter().any(|t| t == "Screen"), "{:?}", h.texts);
+            }
+        }
     }
 
     #[test]
