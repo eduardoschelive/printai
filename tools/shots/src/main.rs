@@ -59,6 +59,12 @@ fn run(out: &Path) -> Result<(), String> {
     settings_scene(font, Section::Toolbar)?.save(&out.join("settings-toolbar.png"))?;
     settings_scene(font, Section::Colors)?.save(&out.join("settings-colors.png"))?;
     menu_scene(font).save(&out.join("tray-menu.png"))?;
+    if let Some(dir) = std::env::var_os("PRINTAI_SHOTS_FULL") {
+        for section in Section::ALL {
+            let name = format!("settings-{section:?}.png").to_lowercase();
+            settings_scene(font, section)?.save(&PathBuf::from(&dir).join(name))?;
+        }
+    }
     println!("pictures written to {}", out.display());
     Ok(())
 }
