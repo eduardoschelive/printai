@@ -40,7 +40,8 @@ const RECORD_PULSE: f64 = 1.2;
 /// How long Esc waits for its second press while recording, in seconds.
 const DISCARD_WAIT: f64 = 3.0;
 const DISCARD_NOTICE: &str = "Press again to discard";
-const RECORDING_HINT: &str = "Record to pause  ·  Save or Copy to finish  ·  Esc to discard";
+const RECORDING_HINT: &str =
+    "PrintScreen pauses  ·  Save or Copy to finish  ·  Cancel twice to discard";
 
 // Layout, in points.
 const BUTTON: f32 = 32.0;
@@ -3019,6 +3020,15 @@ mod tests {
         let under = Rect::from_min_max(pos2(bar.center().x, bar.bottom() + 20.), pos2(500., 380.));
         let label = size_label_rect(under, size, screen(), Some(bar));
         assert!(under.contains_rect(label) && !label.intersects(bar));
+    }
+
+    #[test]
+    fn a_recording_hint_names_what_works_from_any_app() {
+        // Keys reach the overlay only while it has the focus, which clicking
+        // into the app being recorded takes away; PrintScreen and the bar's
+        // buttons always work.
+        assert!(RECORDING_HINT.contains("PrintScreen"));
+        assert!(!RECORDING_HINT.contains("Esc"));
     }
 
     #[test]
