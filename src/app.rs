@@ -417,13 +417,19 @@ impl App {
         self.desk.set_recording(Some(status));
         // A paused recording stands still: drawn again only when it changes.
         let redraw = !status.paused || self.desk.revision() != before;
-        if let Some(overlay) = self.overlays.get_mut(monitor) {
+        // Every screen stays usable: each overlay takes only the clicks
+        // meant for the bar or a drawing.
+        let cursor = platform::cursor_position();
+        for (i, overlay) in self.overlays.iter_mut().enumerate() {
+            let through =
+                cursor.is_some_and(|cursor| overlay.clicks_through_at(&self.desk, cursor));
+            overlay.set_click_through(through);
+            if i != monitor {
+                continue;
+            }
             if let Some(text) = notice {
                 overlay.notify(text);
             }
-            let through = platform::cursor_position()
-                .is_some_and(|cursor| overlay.clicks_through_at(&self.desk, cursor));
-            overlay.set_click_through(through);
             if redraw {
                 overlay.request_redraw();
             }
