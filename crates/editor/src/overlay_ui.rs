@@ -39,7 +39,7 @@ const RECORD_PULSE: f64 = 1.2;
 /// How long Esc waits for its second press while recording, in seconds.
 const DISCARD_WAIT: f64 = 3.0;
 const DISCARD_NOTICE: &str = "Press again to discard";
-const RECORDING_HINT: &str = "Record to pause  ·  Save or Copy when paused  ·  Esc to discard";
+const RECORDING_HINT: &str = "Record to pause  ·  Save or Copy to finish  ·  Esc to discard";
 
 // Layout, in points.
 const BUTTON: f32 = 32.0;
@@ -819,7 +819,6 @@ fn handle_input(
         desk.step_width(up);
     }
     if let Some(action) = input.action
-        && can_finish(desk)
         && let Some(outcome) = finish(desk, action)
     {
         return Some(outcome);
@@ -1000,11 +999,6 @@ fn toggle(state: &mut OverlayState, kind: Popover) {
     state.editor = None;
 }
 
-/// Whether Save and Copy work now: not while a recording runs (only paused).
-fn can_finish(desk: &Desktop) -> bool {
-    desk.recording().is_none_or(|r| r.paused)
-}
-
 /// The Record button or key: only for a selection on one monitor.
 fn record(desk: &Desktop) -> Option<OverlayOutcome> {
     desk.recordable_monitor().map(|_| OverlayOutcome::Record)
@@ -1053,9 +1047,8 @@ fn press_bar_button(
         BarButton::Redo => desk.redo(),
         BarButton::Record => return record(desk),
         BarButton::Cancel => return cancel(state, desk, now),
-        BarButton::Save if can_finish(desk) => return finish(desk, Action::Save),
-        BarButton::Copy if can_finish(desk) => return finish(desk, Action::Copy),
-        BarButton::Save | BarButton::Copy => {}
+        BarButton::Save => return finish(desk, Action::Save),
+        BarButton::Copy => return finish(desk, Action::Copy),
     }
     None
 }
@@ -2213,8 +2206,7 @@ fn paint_edit_bar(
             HOVER_TIME,
         );
         let fill = lerp_color(ACCENT, ACCENT_LIGHT, copy_hover);
-        let dim = if can_finish(bv.desk) { 1.0 } else { 0.35 };
-        painter.rect_filled(copy, BUTTON_RADIUS, fill.gamma_multiply(alpha * dim));
+        painter.rect_filled(copy, BUTTON_RADIUS, fill.gamma_multiply(alpha));
     }
     // Record, while recording: a soft red that breathes, held still when
     // paused, with a red edge.
@@ -2254,7 +2246,6 @@ fn paint_edit_bar(
         let enabled = match button {
             BarButton::Undo => annotations.can_undo(),
             BarButton::Redo => annotations.can_redo(),
-            BarButton::Save | BarButton::Copy => can_finish(bv.desk),
             BarButton::Record => bv.desk.recordable_monitor().is_some(),
             _ => true,
         };
@@ -3342,18 +3333,32 @@ mod tests {
     }
 
     #[test]
-    fn save_and_copy_wait_for_pause() {
-        let mut h = Harness::new();
-        select(&mut h);
-        record(&mut h, false, 1);
+    fn save_and_copy_finish_a_recording_without_a_pause() {
         let c = bar_button(BarButton::Copy);
-        assert_eq!(h.frame(click(c.x, c.y)), None);
-        assert_eq!(h.frame(vec![key(Key::Enter)]), None);
-        record(&mut h, true, 1);
-        assert_eq!(
-            h.frame(click(c.x, c.y)),
-            Some(OverlayOutcome::Finish(SELECTED, Action::Copy))
-        );
+        let s = bar_button(BarButton::Save);
+        for paused in [false, true] {
+            let mut h = Harness::new();
+            select(&mut h);
+            record(&mut h, paused, 1);
+            assert_eq!(
+                h.frame(click(c.x, c.y)),
+                Some(OverlayOutcome::Finish(SELECTED, Action::Copy))
+            );
+            let mut h = Harness::new();
+            select(&mut h);
+            record(&mut h, paused, 1);
+            assert_eq!(
+                h.frame(click(s.x, s.y)),
+                Some(OverlayOutcome::Finish(SELECTED, Action::Save))
+            );
+            let mut h = Harness::new();
+            select(&mut h);
+            record(&mut h, paused, 1);
+            assert_eq!(
+                h.frame(vec![key(Key::Enter)]),
+                Some(OverlayOutcome::Finish(SELECTED, Action::Enter))
+            );
+        }
     }
 
     #[test]
