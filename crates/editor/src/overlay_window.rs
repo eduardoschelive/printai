@@ -34,9 +34,10 @@ const HIDDEN_SIZE: PhysicalSize<u32> = PhysicalSize::new(1, 1);
 /// How much smaller the blurred copy behind the glass panels is.
 const BLUR_FACTOR: u32 = 16;
 
+/// The capture as the window draws it, given back by `free_capture`.
 struct Capture {
-    texture: egui::TextureHandle,
-    blurred: egui::TextureHandle,
+    texture: egui::TextureId,
+    blurred: egui::TextureId,
     size: [u32; 2],
 }
 
@@ -190,24 +191,23 @@ impl OverlayWindow {
     }
 
     fn set_capture(&mut self, capture: &RgbaImage) {
-        let size = [capture.width(), capture.height()];
-        let ctx = self.gl.egui_ctx();
-        let image = egui::ColorImage::from_rgba_unmultiplied(
-            [size[0] as usize, size[1] as usize],
-            capture.as_raw(),
-        );
-        let texture = ctx.load_texture("capture", image, egui::TextureOptions::NEAREST);
-        let small = blurred_thumbnail(capture, BLUR_FACTOR);
-        let blurred_image = egui::ColorImage::from_rgba_unmultiplied(
-            [small.width() as usize, small.height() as usize],
-            small.as_raw(),
-        );
-        let blurred = ctx.load_texture("blurred", blurred_image, egui::TextureOptions::LINEAR);
+        self.free_capture();
+        let texture = self.gl.upload_image(capture, false);
+        let blurred = self
+            .gl
+            .upload_image(&blurred_thumbnail(capture, BLUR_FACTOR), true);
         self.capture = Some(Capture {
             texture,
             blurred,
-            size,
+            size: [capture.width(), capture.height()],
         });
+    }
+
+    fn free_capture(&mut self) {
+        if let Some(capture) = self.capture.take() {
+            self.gl.free_image(capture.texture);
+            self.gl.free_image(capture.blurred);
+        }
     }
 
     /// Plays the close animation (with a copy flash when `flash`, holding
@@ -225,7 +225,7 @@ impl OverlayWindow {
         self.gl.set_visible(false);
         self.set_click_through(false);
         self.visible = false;
-        self.capture = None;
+        self.free_capture();
         self.state = OverlayState::default();
         // One more frame, never presented, so egui hands the textures' memory
         // back to the GPU.
@@ -300,8 +300,8 @@ impl OverlayWindow {
             |ui| {
                 if let Some(c) = capture {
                     let view = OverlayView {
-                        capture: &c.texture,
-                        blurred: &c.blurred,
+                        capture: c.texture,
+                        blurred: c.blurred,
                         image_size: c.size,
                         view_px: [c.size[0].min(window.width), c.size[1].min(window.height)],
                         monitor: index,

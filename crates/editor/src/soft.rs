@@ -57,6 +57,8 @@ pub struct SoftRenderer {
     tiles: Vec<u64>,
     size: (u32, u32),
     generations: u64,
+    /// The last id handed out by `set_image`.
+    images: u64,
 }
 
 impl SoftRenderer {
@@ -105,6 +107,46 @@ impl SoftRenderer {
                 texture.generation = generation;
             }
         }
+    }
+
+    /// Takes `image` (opaque or not, straight RGBA) as a texture egui can
+    /// draw by the returned id, with no copy in egui's format on the way.
+    /// `smooth`: filtered when scaled. Let it go with `free_image`.
+    pub fn set_image(&mut self, image: &image::RgbaImage, smooth: bool) -> TextureId {
+        let pixels: Vec<u32> = image
+            .pixels()
+            .map(|p| {
+                let [r, g, b, a] = p.0;
+                let a32 = u32::from(a);
+                pack([
+                    mul255(u32::from(r), a32) as u8,
+                    mul255(u32::from(g), a32) as u8,
+                    mul255(u32::from(b), a32) as u8,
+                    a,
+                ])
+            })
+            .collect();
+        self.images += 1;
+        self.generations += 1;
+        let id = TextureId::User(self.images);
+        let opaque = pixels.iter().all(|p| p >> 24 == 0xFF);
+        self.textures.insert(
+            id,
+            Texture {
+                width: image.width() as usize,
+                height: image.height() as usize,
+                pixels,
+                smooth,
+                opaque,
+                generation: self.generations,
+            },
+        );
+        id
+    }
+
+    /// Lets go of an image from `set_image`.
+    pub fn free_image(&mut self, id: TextureId) {
+        self.textures.remove(&id);
     }
 
     /// Lets go of textures egui is done with; call after `paint`.
@@ -1121,5 +1163,29 @@ mod tests {
                 pixel(x, y)
             );
         }
+    }
+
+    #[test]
+    fn an_image_given_directly_is_drawn_like_any_texture() {
+        // No egui copy on the way: straight from the RGBA image.
+        let mut r = SoftRenderer::default();
+        let image =
+            image::RgbaImage::from_fn(4, 2, |x, y| image::Rgba([x as u8 * 10, y as u8, 7, 255]));
+        let id = r.set_image(&image, false);
+        assert!(matches!(id, TextureId::User(_)));
+        let mut m = Mesh::with_texture(id);
+        m.add_rect_with_uv(
+            Rect::from_min_size(pos2(10.0, 10.0), vec2(4.0, 2.0)),
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+        let mut px = vec![0u32; (W * H) as usize];
+        frame(&mut r, &mut px, true, vec![m.clone()]);
+        assert_eq!(at(&px, 13, 11), [30, 1, 7, 255]);
+        // Gone: the same rectangle draws nothing textured any more.
+        r.free_image(id);
+        let mut px = vec![0u32; (W * H) as usize];
+        frame(&mut r, &mut px, true, vec![m]);
+        assert_ne!(at(&px, 13, 11), [30, 1, 7, 255]);
     }
 }

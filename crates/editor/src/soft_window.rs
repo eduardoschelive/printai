@@ -65,8 +65,9 @@ impl RepaintClock {
 /// often egui asks.
 pub const FRAME_GAP: Duration = Duration::from_micros(16_600);
 
-/// Big enough for any monitor's capture.
-const MAX_TEXTURE_SIDE: usize = 16384;
+/// egui's own textures: its font atlas is this wide. Captures don't go
+/// through egui (see `upload_image`), so it can stay small.
+const MAX_TEXTURE_SIDE: usize = 2048;
 
 pub struct SoftWindow {
     egui_ctx: egui::Context,
@@ -197,6 +198,17 @@ impl SoftWindow {
             self.window.request_redraw();
         }
         next
+    }
+
+    /// Takes `image` as a texture to draw by the returned id, straight
+    /// from its pixels; `smooth`: filtered when scaled. Give it back with
+    /// `free_image`.
+    pub fn upload_image(&mut self, image: &image::RgbaImage, smooth: bool) -> egui::TextureId {
+        self.renderer.set_image(image, smooth)
+    }
+
+    pub fn free_image(&mut self, id: egui::TextureId) {
+        self.renderer.free_image(id);
     }
 
     pub fn set_visible(&mut self, visible: bool) {

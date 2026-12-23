@@ -515,8 +515,8 @@ fn capture_scene(desktop: &Canvas, font: Option<&[u8]>, shot: Shot) -> Result<Ca
     }
 
     let view = OverlayView {
-        capture: &capture,
-        blurred: &blurred,
+        capture: capture.id(),
+        blurred: blurred.id(),
         image_size: [w as u32, h as u32],
         view_px: [w as u32, h as u32],
         monitor: 0,

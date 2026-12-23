@@ -20,7 +20,7 @@ use crate::recording::compose::OutputFormat;
 use egui::epaint::{RectShape, Shadow};
 use egui::{
     Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Key, Painter, PointerButton, Pos2, Rect,
-    Shape, Stroke, StrokeKind, TextureHandle, Vec2, lerp, pos2, vec2,
+    Shape, Stroke, StrokeKind, TextureId, Vec2, lerp, pos2, vec2,
 };
 
 // Palette.
@@ -128,11 +128,11 @@ pub enum OverlayOutcome {
 }
 
 /// What one overlay frame shows.
-pub struct OverlayView<'a> {
+pub struct OverlayView {
     /// The frozen capture of this monitor.
-    pub capture: &'a TextureHandle,
+    pub capture: TextureId,
     /// A small blurred copy of it, drawn behind the glass panels.
-    pub blurred: &'a TextureHandle,
+    pub blurred: TextureId,
     pub image_size: [u32; 2],
     /// The top-left part of the capture the window shows at 1:1.
     pub view_px: [u32; 2],
@@ -1137,7 +1137,7 @@ fn paint(
     // through, undimmed: only the frame, the bar and the time are left.
     if recording.is_none() {
         let view_uv = Rect::from_min_max(pos2(0.0, 0.0), view_uv_max(view).to_pos2());
-        painter.image(view.capture.id(), screen, view_uv, Color32::WHITE);
+        painter.image(view.capture, screen, view_uv, Color32::WHITE);
     }
 
     // The shared highlight, mapped onto this monitor.
@@ -1780,7 +1780,7 @@ fn paint_magnifier(
     painter.add(shadow.as_shape(rect, radius));
     painter.add(
         RectShape::filled(rect, radius, Color32::WHITE.gamma_multiply(fade))
-            .with_texture(view.capture.id(), uv),
+            .with_texture(view.capture, uv),
     );
     let cell = MAGNIFIER_SIZE / MAGNIFIED_PIXELS;
     let pixel = Rect::from_center_size(rect.center(), Vec2::splat(cell));
@@ -1916,7 +1916,7 @@ fn glass(painter: &Painter, screen: Rect, view: &OverlayView, rect: Rect, radius
     let uv = Rect::from_min_max(to_uv(rect.min), to_uv(rect.max));
     painter.add(
         RectShape::filled(rect, radius, Color32::WHITE.gamma_multiply(fade))
-            .with_texture(view.blurred.id(), uv),
+            .with_texture(view.blurred, uv),
     );
     painter.rect_filled(rect, radius, GLASS_TINT.gamma_multiply(fade));
     painter.rect_stroke(
@@ -2831,8 +2831,8 @@ mod tests {
             };
             let origin = monitors()[self.monitor].min;
             let view = OverlayView {
-                capture: &self.texture,
-                blurred: &self.blurred,
+                capture: self.texture.id(),
+                blurred: self.blurred.id(),
                 image_size: [1200, 800],
                 view_px: [1200, 800],
                 monitor: self.monitor,
