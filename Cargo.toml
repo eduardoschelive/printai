@@ -10,7 +10,7 @@ repository = "https://github.com/eduardoschelive/printai"
 
 [package]
 name = "printai"
-version = "0.1.0"
+version = "0.2.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
