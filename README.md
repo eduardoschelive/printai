@@ -98,7 +98,16 @@ If you turn on *Start with Windows*, printaí adds its own entry under `HKCU\Sof
 
 ## Install
 
-There are no releases yet, so for now you build it yourself (see below) and run `printai.exe`. There's no installer and it doesn't need one: drop the exe in a folder, run it, and it shows up in the tray.
+There are no releases yet, so for now you build the installer yourself (see below) and run `printai-setup-<version>.exe`. It installs for your user only, no admin rights, into `%LOCALAPPDATA%\Programs\printai`, and:
+
+- adds printaí to the Start menu and the desktop; both open *Settings*, even when printaí is already running in the tray;
+- turns on *Start with Windows* (switch it off in *Settings > General*);
+- opens printaí on *Settings* when it finishes;
+- lists it under *Windows Settings > Apps*, where you uninstall it. Uninstalling leaves your settings and screenshots alone.
+
+Running the setup again over an installed printaí closes it and puts the new one in place.
+
+Don't point *Start with Windows* at an exe inside WSL (`\\wsl.localhost\...`): Windows treats it as a network file and asks for permission at every sign-in.
 
 ### The Snipping Tool thing
 
@@ -112,7 +121,11 @@ I work in WSL2 and cross-compile to Windows with the GNU toolchain, so you need 
 cargo build --release --target x86_64-pc-windows-gnu
 ```
 
-The exe ends up in `target/x86_64-pc-windows-gnu/release/printai.exe`.
+The exe ends up in `target/x86_64-pc-windows-gnu/release/printai.exe`. The installer is built with [NSIS](https://nsis.sourceforge.io/) (`sudo apt install nsis`):
+
+```sh
+installer/build.sh    # target/installer/printai-setup-<version>.exe
+```
 
 Tests:
 
@@ -132,11 +145,12 @@ cargo test --workspace --target x86_64-pc-windows-gnu  # everything, needs Windo
 
 | What | Where |
 |---|---|
+| printaí itself | `%LOCALAPPDATA%\Programs\printai` |
 | Settings | `%APPDATA%\printai\config.txt` |
 | Log | `%APPDATA%\printai\printai.log` (*Settings > About* opens the folder) |
 | Screenshots | `Pictures\Screenshots`, unless you picked another folder |
 
-If PrintScreen does nothing, the log is the first place to look. Only one copy runs at a time, so a second one just quits.
+If PrintScreen does nothing, the log is the first place to look. Only one copy runs at a time: a second one quits, after asking the first to open *Settings* when it was started from a shortcut.
 
 ## License
 
