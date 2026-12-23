@@ -27,6 +27,8 @@ use egui::{
 const ACCENT: Color32 = Color32::from_rgb(139, 92, 246);
 const ACCENT_LIGHT: Color32 = Color32::from_rgb(167, 139, 250);
 const DIM: Color32 = Color32::from_rgba_premultiplied(8, 6, 14, 133);
+/// Painted where a see-through overlay must still take clicks.
+const CLICK_WASH: Color32 = Color32::from_black_alpha(1);
 const GLASS_TINT: Color32 = Color32::from_rgba_premultiplied(13, 12, 18, 148);
 const GLASS_BORDER: Color32 = Color32::from_rgba_premultiplied(23, 23, 23, 23);
 const HOVER: Color32 = Color32::from_rgba_premultiplied(26, 26, 26, 26);
@@ -1167,6 +1169,20 @@ fn paint(
                 paint_dim(painter, screen, Rect::NOTHING, fade * (1.0 - lit));
             }
             paint_frame(painter, screen, fade * lit, recording.is_some());
+        }
+    }
+
+    // While recording the window is see-through, and a see-through window
+    // gets no clicks where nothing is painted: with a drawing tool out, the
+    // area takes a wash too faint to see (and the overlay is left out of
+    // the recording), so drawing and typing land here, not in the app.
+    if recording.is_some()
+        && desk.tool() != Tool::Move
+        && let Some(sel) = desk.selection()
+    {
+        let area = map.rect_to_local(sel).intersect(screen);
+        if area.is_positive() {
+            painter.rect_filled(area, 0.0, CLICK_WASH);
         }
     }
 
@@ -3530,6 +3546,24 @@ mod tests {
         h.desk.set_tool(Tool::Rect);
         assert!(!click_through(&h.desk, None, inside), "drawing");
         assert!(click_through(&h.desk, None, outside), "nothing to draw on");
+    }
+
+    #[test]
+    fn a_recording_catches_clicks_on_the_area_only_while_drawing() {
+        // A see-through window gets no clicks where nothing is painted, so
+        // the area takes a wash too faint to see while a drawing tool is
+        // out, and none with the move tool (clicks go to the app there).
+        let wash = Color32::from_black_alpha(1);
+        let mut h = Harness::new();
+        select(&mut h);
+        record(&mut h, false, 1);
+        h.desk.set_tool(Tool::Move);
+        let t = h.time;
+        h.frame_at(t + 1.0, vec![]);
+        assert!(!h.fills.contains(&wash));
+        h.desk.set_tool(Tool::Text);
+        h.frame_at(t + 2.0, vec![]);
+        assert!(h.fills.contains(&wash));
     }
 
     #[test]
