@@ -302,7 +302,8 @@ const TRAY_DELAY_LABELS: [&str; 4] = ["Off", "3 s", "5 s", "10 s"];
 const FORMATS: [&str; 2] = ["PNG", "JPG"];
 const RECORD_FORMATS: [&str; 3] = ["Auto", "GIF", "MP4"];
 const GIF_LIMIT_LABELS: [&str; 4] = ["5 s", "10 s", "15 s", "30 s"];
-const FILE_NAME_WIDTH: f32 = 250.0;
+/// As wide as the three shortcut buttons above it on the Saving page.
+const FILE_NAME_WIDTH: f32 = 3.0 * KEY_PILL.x + 2.0 * KEY_CELL_GAP;
 /// The toolbar list: a header line, then one line per button.
 const TOOLBAR_HEADER: f32 = 26.0;
 const TOOLBAR_ITEM: f32 = 30.0;
@@ -310,6 +311,8 @@ const TOOLBAR_ITEM: f32 = 30.0;
 /// A shortcut button, and the room for each in a row of them.
 const KEY_PILL: Vec2 = vec2(110.0, 28.0);
 const KEY_CELL_GAP: f32 = 12.0;
+/// The room for the labels above shortcut buttons.
+const KEY_LABEL: f32 = 18.0;
 
 fn toolbar_height(items: usize) -> f32 {
     TOOLBAR_HEADER + items as f32 * TOOLBAR_ITEM
@@ -375,7 +378,7 @@ impl Control {
                 let labeled = entries.iter().any(|(label, _)| !label.is_empty());
                 vec2(
                     entries.len() as f32 * (KEY_PILL.x + KEY_CELL_GAP) - KEY_CELL_GAP,
-                    KEY_PILL.y + if labeled { 18.0 } else { 0.0 },
+                    KEY_PILL.y + if labeled { KEY_LABEL } else { 0.0 },
                 )
             }
             Self::FileName(..) => vec2(FILE_NAME_WIDTH, 32.0),
@@ -398,7 +401,18 @@ impl Control {
             Self::Preview(_) => PREVIEW_HEIGHT,
             Self::Palette(colors) => palette_height(colors.len()) + 16.0,
             Self::Toolbar(items, ..) => toolbar_height(items.len()) + 8.0,
-            _ => ROW_HEIGHT,
+            _ => ROW_HEIGHT + self.label_room(),
+        }
+    }
+
+    /// Room on top for labels that sit above the control proper, which is
+    /// what lines up with the row's text.
+    fn label_room(&self) -> f32 {
+        match self {
+            Self::Keys(entries, _) if entries.iter().any(|(label, _)| !label.is_empty()) => {
+                KEY_LABEL
+            }
+            _ => 0.0,
         }
     }
 }
@@ -663,8 +677,12 @@ pub fn layout(screen: Rect, rows: &[Row]) -> Vec<RowLayout> {
             let rect = Rect::from_min_max(pos2(left, top), pos2(right, top + height));
             top += height;
             let size = row.control.size(rect.width());
+            let room = row.control.label_room();
             let control = Rect::from_min_size(
-                pos2(rect.right() - size.x, rect.center().y - size.y / 2.0),
+                pos2(
+                    rect.right() - size.x,
+                    rect.center().y - (size.y - room) / 2.0 - room,
+                ),
                 size,
             );
             RowLayout { rect, control }
@@ -1809,7 +1827,7 @@ fn file_name_ui(
     visuals.selection.bg_fill = ACCENT.gamma_multiply(0.45);
     let edit = egui::TextEdit::singleline(&mut text)
         .id(edit_id)
-        .font(FontId::proportional(13.5))
+        .font(FontId::proportional(13.0))
         .text_color(TEXT)
         .hint_text("printai-{date}_{time}")
         .frame(egui::Frame::NONE)
@@ -3216,6 +3234,25 @@ mod tests {
                 "https://github.com/eduardoschelive/printai"
             )]
         );
+    }
+
+    #[test]
+    fn shortcut_buttons_line_up_with_the_row_and_the_file_name_with_them() {
+        let model = model();
+        let rows = rows(Section::Saving, &model);
+        let laid = layout(screen(), &rows);
+        let keys = rows.iter().position(|r| r.title == "Keys").unwrap();
+        let name = rows.iter().position(|r| r.title == "File name").unwrap();
+        let cells = key_cells(laid[keys].control, 3);
+        for (label, pill) in &cells {
+            // Centered on the row like every other control, labels above.
+            assert!((pill.center().y - laid[keys].rect.center().y).abs() < 0.5);
+            assert!(label.bottom() <= pill.top() && label.top() >= laid[keys].rect.top() + 6.0);
+        }
+        // The file name field spans the shortcut column above it.
+        let field = laid[name].control;
+        assert!((field.left() - cells[0].1.left()).abs() < 0.5);
+        assert!((field.right() - cells[2].1.right()).abs() < 0.5);
     }
 
     #[test]
