@@ -99,7 +99,7 @@ If you turn on *Start with Windows*, printaí adds its own entry under `HKCU\Sof
 
 ## Install
 
-There are no releases yet, so for now you build the installer yourself (see below) and run `printai-setup-<version>.exe`. It installs for your user only, no admin rights, into `%LOCALAPPDATA%\Programs\printai`, and:
+Download `printai-setup-<version>.exe` from the [latest release](https://github.com/eduardoschelive/printai/releases/latest) and run it (or build it yourself, see below). Windows may warn that it doesn't know the publisher, since the installer isn't signed: *More info > Run anyway*. It installs for your user only, no admin rights, into `%LOCALAPPDATA%\Programs\printai`, and:
 
 - adds printaí to the Start menu and the desktop; both open *Settings*, even when printaí is already running in the tray;
 - turns on *Start with Windows* (switch it off in *Settings > General*);
