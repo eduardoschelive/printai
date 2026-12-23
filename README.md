@@ -57,6 +57,7 @@ Everything you pick sticks around for next time.
 - Once a copy or save is really done, a small note at the bottom of the screen says so (or says it failed). Click a saved one to see the file in its folder.
 - From the tray, a capture can wait a few seconds first, to catch menus that close when you press a key.
 - Win+PrtSc and Alt+PrtSc are left alone, so the Windows ones still work.
+- It's light: at rest it holds under 10 MB of memory and uses no CPU, and it draws everything on the CPU, so there is no graphics driver in it and it works without a GPU too (virtual machines, Remote Desktop).
 
 ## Shortcuts
 
