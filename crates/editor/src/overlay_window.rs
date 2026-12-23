@@ -1,11 +1,12 @@
 //! One borderless, always-on-top overlay window per monitor, each with its own
-//! OpenGL context and egui instance. Created hidden at startup; `show` only
-//! uploads the capture and makes it visible, so PrintScreen responds at once.
+//! egui instance, drawn on the CPU (see `soft_window`). Created hidden at
+//! startup; `show` only takes the capture and makes it visible, so
+//! PrintScreen responds at once.
 
 use crate::blur::blurred_thumbnail;
 use crate::desktop::Desktop;
-use crate::gl_window::GlWindow;
 use crate::overlay_ui::{OverlayOutcome, OverlayState, OverlayView, overlay_ui};
+use crate::soft_window::{MakeSurface, SoftWindow};
 use image::RgbaImage;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, MouseButton, WindowEvent};
@@ -13,9 +14,9 @@ use winit::event_loop::ActiveEventLoop;
 use winit::monitor::MonitorHandle;
 use winit::window::{Window, WindowId, WindowLevel};
 
-/// Overlay windows are this many pixels shorter than their monitor. A GPU
-/// window that exactly covers a monitor is treated as a fullscreen game by
-/// GPU overlays (the NVIDIA "Alt+Z" popup), so the overlay is never exactly
+/// Overlay windows are this many pixels shorter than their monitor. A
+/// window that exactly covers a monitor is taken for a fullscreen game (by
+/// the NVIDIA "Alt+Z" popup, among others), so the overlay is never exactly
 /// fullscreen; the capture is still shown at 1:1.
 pub const WINDOW_HEIGHT_INSET_PX: u32 = 1;
 
@@ -27,8 +28,7 @@ pub fn overlay_window_size(monitor: PhysicalSize<u32>) -> PhysicalSize<u32> {
     )
 }
 
-/// A hidden overlay's size: the driver keeps buffers as big as the window
-/// for as long as it exists, so it only covers its monitor while shown.
+/// A hidden overlay's size: it takes its monitor's as it opens.
 const HIDDEN_SIZE: PhysicalSize<u32> = PhysicalSize::new(1, 1);
 
 /// How much smaller the blurred copy behind the glass panels is.
@@ -41,7 +41,7 @@ struct Capture {
 }
 
 pub struct OverlayWindow {
-    gl: GlWindow,
+    gl: SoftWindow,
     monitor_position: PhysicalPosition<i32>,
     monitor_size: PhysicalSize<u32>,
     capture: Option<Capture>,
@@ -58,6 +58,7 @@ impl OverlayWindow {
         event_loop: &ActiveEventLoop,
         monitor: MonitorHandle,
         font: Option<&[u8]>,
+        make: MakeSurface,
     ) -> Result<Self, String> {
         let monitor_position = monitor.position();
         let monitor_size = monitor.size();
@@ -69,10 +70,8 @@ impl OverlayWindow {
             .with_position(monitor_position)
             .with_inner_size(HIDDEN_SIZE)
             .with_visible(false);
-        // Don't wait for vsync: with one window per monitor, each swap would
-        // wait for the others and halve the animation frame rate. The
-        // overlays are ordinary composed windows, so there is no tearing.
-        let gl = GlWindow::new(event_loop, attributes, font, false, true)?;
+        // See-through: while recording, the live screen shows through.
+        let gl = SoftWindow::new(event_loop, attributes, font, true, make)?;
         Ok(Self {
             gl,
             monitor_position,
@@ -100,6 +99,12 @@ impl OverlayWindow {
         self.monitor_size
     }
 
+    /// A frame egui wanted later: asked for if due, else when it will be
+    /// (see `SoftWindow::poll_repaint`).
+    pub fn poll_repaint(&mut self, now: std::time::Instant) -> Option<std::time::Instant> {
+        self.gl.poll_repaint(now)
+    }
+
     pub fn is_visible(&self) -> bool {
         self.visible
     }
@@ -122,19 +127,17 @@ impl OverlayWindow {
         self.state = OverlayState::default();
         self.visible = true;
         self.redraw(desk, index, now);
-        self.gl.window().set_visible(true);
+        self.gl.set_visible(true);
     }
 
     /// Lets clicks through to the window below (`true`), or takes them
     /// again. Only touches the window when that changes.
-    pub fn set_click_through(&self, on: bool) {
+    pub fn set_click_through(&mut self, on: bool) {
         if self.click_through.get() == on {
             return;
         }
-        match self.gl.window().set_cursor_hittest(!on) {
-            Ok(()) => self.click_through.set(on),
-            Err(e) => log::warn!("letting clicks through the overlay: {e}"),
-        }
+        self.gl.set_click_through(on);
+        self.click_through.set(on);
     }
 
     /// The editing bar and its open popover as last drawn, in global
@@ -219,7 +222,7 @@ impl OverlayWindow {
     /// Hides the window and frees the capture textures.
     pub fn hide(&mut self) {
         // Hidden first: changing how it takes clicks redraws a shown window.
-        self.gl.window().set_visible(false);
+        self.gl.set_visible(false);
         self.set_click_through(false);
         self.visible = false;
         self.capture = None;
@@ -227,17 +230,6 @@ impl OverlayWindow {
         // One more frame, never presented, so egui hands the textures' memory
         // back to the GPU.
         self.gl.frame(|_| {}, false);
-        self.shrink();
-    }
-
-    /// Down to `HIDDEN_SIZE`, so the driver lets go of the screen-sized
-    /// buffers a window this big draws into (tens of megabytes each).
-    fn shrink(&mut self) {
-        if let Some(applied) = self.gl.window().request_inner_size(HIDDEN_SIZE) {
-            self.gl.resize(applied);
-        }
-        // Drawn once at the new size, never shown, for the old buffers to go.
-        self.gl.frame(|_| {}, true);
     }
 
     pub fn on_window_event(
@@ -323,11 +315,9 @@ impl OverlayWindow {
         if !drew {
             return None;
         }
+        // While an animation runs, the next frame comes from `poll_repaint`.
         if self.state.close_finished() {
             self.hide();
-        } else if self.gl.wants_repaint() {
-            // An animation is running: keep drawing until it settles.
-            self.gl.window().request_redraw();
         }
         outcome
     }

@@ -3,6 +3,7 @@
 
 use crate::config::{self, Config};
 use crate::idle::{IdleRelease, Step};
+use crate::platform::surface::make_surface;
 use crate::platform::{self, autostart, capture, clipboard, save, snipping, tray};
 use crate::recording::{RecordingSession, SessionEvent};
 use image::RgbaImage;
@@ -251,7 +252,7 @@ impl App {
     fn build_overlays(&mut self, event_loop: &ActiveEventLoop) {
         self.overlays.clear();
         for monitor in event_loop.available_monitors() {
-            match OverlayWindow::new(event_loop, monitor, self.font.as_deref()) {
+            match OverlayWindow::new(event_loop, monitor, self.font.as_deref(), make_surface) {
                 Ok(overlay) => {
                     platform::tweak_overlay(overlay.window());
                     self.overlays.push(overlay);
@@ -897,7 +898,7 @@ impl App {
             return;
         }
         self.autostart = autostart::is_enabled();
-        let mut window = match SettingsWindow::new(event_loop, self.font.as_deref()) {
+        let mut window = match SettingsWindow::new(event_loop, self.font.as_deref(), make_surface) {
             Ok(window) => window,
             Err(e) => {
                 log::error!("opening settings: {e}");
@@ -1242,10 +1243,29 @@ fn save_recording(reader: &FrameReader, job: &SaveJob) -> Result<Option<Action>,
 impl ApplicationHandler<AppEvent> for App {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         use winit::event_loop::ControlFlow;
-        let recording = self.recording.as_ref().is_some_and(|r| r.session.is_some());
-        if recording {
+        let now = Instant::now();
+        // The earliest moment something wants the loop awake again.
+        let mut wake: Option<Instant> = None;
+        let mut wake_at = |at: Instant| wake = Some(wake.map_or(at, |w| w.min(at)));
+        if self.recording.as_ref().is_some_and(|r| r.session.is_some()) {
             self.recording_tick();
-            event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + RECORDING_TICK));
+            wake_at(now + RECORDING_TICK);
+        }
+        // Frames egui asked for later (a tooltip's delay): woken for then,
+        // not drawn over and over until then.
+        let later = self
+            .overlays
+            .iter_mut()
+            .map(|o| o.poll_repaint(now))
+            .chain([
+                self.menu.as_mut().and_then(|m| m.poll_repaint(now)),
+                self.toast.as_mut().and_then(|t| t.poll_repaint(now)),
+                self.settings.as_mut().and_then(|s| s.poll_repaint(now)),
+            ])
+            .flatten()
+            .min();
+        if let Some(at) = later {
+            wake_at(at);
         }
         let busy = self.recording.is_some()
             || self.session.is_some()
@@ -1253,15 +1273,12 @@ impl ApplicationHandler<AppEvent> for App {
             || self.menu.as_ref().is_some_and(MenuWindow::is_visible)
             || self.toast.as_ref().is_some_and(ToastWindow::is_visible)
             || self.overlays.iter().any(OverlayWindow::is_visible);
-        match self.idle.step(busy, Instant::now()) {
-            Step::Release => {
-                platform::release_idle_memory();
-                event_loop.set_control_flow(ControlFlow::Wait);
-            }
-            Step::WakeAt(at) => event_loop.set_control_flow(ControlFlow::WaitUntil(at)),
-            Step::Wait if !recording => event_loop.set_control_flow(ControlFlow::Wait),
+        match self.idle.step(busy, now) {
+            Step::Release => platform::release_idle_memory(),
+            Step::WakeAt(at) => wake_at(at),
             Step::Wait => {}
         }
+        event_loop.set_control_flow(wake.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
@@ -1284,14 +1301,14 @@ impl ApplicationHandler<AppEvent> for App {
         }
         self.build_overlays(event_loop);
         platform::record::clean_clips();
-        match MenuWindow::new(event_loop, self.font.as_deref()) {
+        match MenuWindow::new(event_loop, self.font.as_deref(), make_surface) {
             Ok(menu) => {
                 platform::tweak_menu_window(menu.window());
                 self.menu = Some(menu);
             }
             Err(e) => log::error!("creating the tray menu: {e}"),
         }
-        match ToastWindow::new(event_loop, self.font.as_deref()) {
+        match ToastWindow::new(event_loop, self.font.as_deref(), make_surface) {
             Ok(toast) => {
                 // Out of the taskbar and of captures, like the overlays.
                 platform::tweak_overlay(toast.window());

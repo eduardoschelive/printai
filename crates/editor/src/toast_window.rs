@@ -3,7 +3,7 @@
 //! by a paste somewhere else) and lets clicks through unless the note can
 //! be clicked.
 
-use crate::gl_window::GlWindow;
+use crate::soft_window::{MakeSurface, SoftWindow};
 use crate::toast_ui::{
     Notice, ToastOutcome, ToastState, text_width, toast_position, toast_size, toast_ui,
 };
@@ -14,24 +14,27 @@ use winit::event_loop::ActiveEventLoop;
 use winit::window::{Window, WindowId, WindowLevel};
 
 pub struct ToastWindow {
-    gl: GlWindow,
+    gl: SoftWindow,
     state: ToastState,
     visible: bool,
 }
 
 impl ToastWindow {
     /// Creates the window, hidden; `font` is the UI font file, if any.
-    pub fn new(event_loop: &ActiveEventLoop, font: Option<&[u8]>) -> Result<Self, String> {
+    pub fn new(
+        event_loop: &ActiveEventLoop,
+        font: Option<&[u8]>,
+        make: MakeSurface,
+    ) -> Result<Self, String> {
         let attributes = Window::default_attributes()
             .with_title("printaí")
             .with_decorations(false)
             .with_resizable(false)
-            .with_transparent(true)
             .with_active(false)
             .with_window_level(WindowLevel::AlwaysOnTop)
             .with_inner_size(LogicalSize::new(1.0, 1.0))
             .with_visible(false);
-        let gl = GlWindow::new(event_loop, attributes, font, true, true)?;
+        let gl = SoftWindow::new(event_loop, attributes, font, true, make)?;
         Ok(Self {
             gl,
             state: ToastState::default(),
@@ -81,13 +84,17 @@ impl ToastWindow {
         if let Some(applied) = window.request_inner_size(inner) {
             self.gl.resize(applied);
         }
-        if let Err(e) = window.set_cursor_hittest(notice.clickable()) {
-            log::warn!("letting clicks through the note: {e}");
-        }
+        self.gl.set_click_through(!notice.clickable());
         self.state.show(notice, now);
         self.visible = true;
         self.redraw(now);
-        self.gl.window().set_visible(true);
+        self.gl.set_visible(true);
+    }
+
+    /// A frame egui wanted later: asked for if due, else when it will be
+    /// (see `SoftWindow::poll_repaint`).
+    pub fn poll_repaint(&mut self, now: std::time::Instant) -> Option<std::time::Instant> {
+        self.gl.poll_repaint(now)
     }
 
     pub fn is_visible(&self) -> bool {
@@ -96,7 +103,7 @@ impl ToastWindow {
 
     pub fn hide(&mut self) {
         if self.visible {
-            self.gl.window().set_visible(false);
+            self.gl.set_visible(false);
             self.visible = false;
         }
     }
@@ -119,18 +126,16 @@ impl ToastWindow {
     }
 
     fn redraw(&mut self, now: f64) -> Option<ToastOutcome> {
-        let (mut outcome, mut moving) = (None, false);
+        let mut outcome = None;
         let state = &mut self.state;
         if !self
             .gl
-            .frame(|ui| (outcome, moving) = toast_ui(ui, state, now), true)
+            .frame(|ui| outcome = toast_ui(ui, state, now).0, true)
         {
             return None;
         }
         if outcome.is_some() || self.state.finished(now) {
             self.hide();
-        } else if moving {
-            self.gl.window().request_redraw();
         }
         outcome
     }

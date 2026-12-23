@@ -3,10 +3,10 @@
 //! when an entry is chosen, on Esc, and when it loses focus (a click
 //! anywhere else).
 
-use crate::gl_window::GlWindow;
 use crate::menu_ui::{
     MenuItem, MenuOutcome, MenuState, items, menu_layout, menu_position, menu_ui,
 };
+use crate::soft_window::{MakeSurface, SoftWindow};
 use egui::{pos2, vec2};
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::WindowEvent;
@@ -15,7 +15,7 @@ use winit::monitor::MonitorHandle;
 use winit::window::{Window, WindowId, WindowLevel};
 
 pub struct MenuWindow {
-    gl: GlWindow,
+    gl: SoftWindow,
     state: MenuState,
     items: Vec<MenuItem>,
     visible: bool,
@@ -23,7 +23,11 @@ pub struct MenuWindow {
 
 impl MenuWindow {
     /// Creates the window, hidden; `font` is the UI font file, if any.
-    pub fn new(event_loop: &ActiveEventLoop, font: Option<&[u8]>) -> Result<Self, String> {
+    pub fn new(
+        event_loop: &ActiveEventLoop,
+        font: Option<&[u8]>,
+        make: MakeSurface,
+    ) -> Result<Self, String> {
         let items = items(false);
         let size = menu_layout(&items).size;
         let attributes = Window::default_attributes()
@@ -33,7 +37,7 @@ impl MenuWindow {
             .with_window_level(WindowLevel::AlwaysOnTop)
             .with_inner_size(LogicalSize::new(f64::from(size.x), f64::from(size.y)))
             .with_visible(false);
-        let gl = GlWindow::new(event_loop, attributes, font, true, false)?;
+        let gl = SoftWindow::new(event_loop, attributes, font, false, make)?;
         Ok(Self {
             gl,
             state: MenuState::default(),
@@ -48,6 +52,12 @@ impl MenuWindow {
 
     pub fn window(&self) -> &Window {
         self.gl.window()
+    }
+
+    /// A frame egui wanted later: asked for if due, else when it will be
+    /// (see `SoftWindow::poll_repaint`).
+    pub fn poll_repaint(&mut self, now: std::time::Instant) -> Option<std::time::Instant> {
+        self.gl.poll_repaint(now)
     }
 
     pub fn is_visible(&self) -> bool {
@@ -108,12 +118,12 @@ impl MenuWindow {
         }
         self.visible = true;
         self.redraw();
-        self.gl.window().set_visible(true);
+        self.gl.set_visible(true);
     }
 
     pub fn hide(&mut self) {
         if self.visible {
-            self.gl.window().set_visible(false);
+            self.gl.set_visible(false);
             self.visible = false;
         }
     }
@@ -163,9 +173,6 @@ impl MenuWindow {
             .frame(|ui| outcome = menu_ui(ui, state, items), true)
         {
             return None;
-        }
-        if self.gl.wants_repaint() {
-            self.gl.window().request_redraw();
         }
         outcome
     }

@@ -135,6 +135,23 @@ impl ToastState {
         (appear * (1.0 - fade)) as f32
     }
 
+    /// How long until the note looks different, in seconds from `now`: 0
+    /// while it pops in or fades, the time left before the fade while it
+    /// stays, `None` while hovered (moving the pointer wakes it) or gone.
+    pub fn next_change(&self, now: f64) -> Option<f64> {
+        let (notice, since) = self.notice.as_ref()?;
+        if self.hovered_since.is_some() || self.finished(now) {
+            return None;
+        }
+        let age = now - since - self.held;
+        let fade = notice.shown_for();
+        Some(if age < POP || age >= fade {
+            0.0
+        } else {
+            fade - age
+        })
+    }
+
     /// Whether the note has come and gone by `now`.
     pub fn finished(&self, now: f64) -> bool {
         match &self.notice {
@@ -169,6 +186,13 @@ pub fn toast_ui(
         _ => {}
     }
     let alpha = state.alpha(now);
+    match state.next_change(now) {
+        Some(0.0) => ui.ctx().request_repaint(),
+        Some(later) => ui
+            .ctx()
+            .request_repaint_after(std::time::Duration::from_secs_f64(later)),
+        None => {}
+    }
     let painter = ui.painter();
     for (grow, strength) in [(6.0, 0.10), (3.0, 0.16)] {
         painter.rect_filled(
@@ -284,6 +308,18 @@ mod tests {
         assert_eq!(at.x, -1920.0 + 960.0 - 150.0);
         assert_eq!(at.y, 357.0 + 1080.0 - 60.0 - 72.0 * 1.5);
         assert!(toast_size(100.0).x > 100.0 + 2.0 * PADDING);
+    }
+
+    #[test]
+    fn it_wants_frames_only_while_it_moves() {
+        let mut state = ToastState::default();
+        assert_eq!(state.next_change(0.0), None);
+        state.show(Notice::Copied, 10.0);
+        assert_eq!(state.next_change(10.0), Some(0.0), "popping in");
+        let staying = state.next_change(10.0 + POP + 0.01).unwrap();
+        assert!((staying - (SHOWN - POP - 0.01)).abs() < 1e-9, "{staying}");
+        assert_eq!(state.next_change(10.0 + SHOWN + 0.01), Some(0.0), "fading");
+        assert_eq!(state.next_change(10.0 + SHOWN + FADE + 0.01), None, "gone");
     }
 
     #[test]

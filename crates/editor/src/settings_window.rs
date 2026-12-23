@@ -2,22 +2,26 @@
 //! fixed size, centered on the primary monitor. Created when opened from the
 //! tray and dropped when closed, so it costs nothing the rest of the time.
 
-use crate::gl_window::GlWindow;
 use crate::settings_ui::{SettingsAction, SettingsModel, SettingsState, WINDOW_SIZE, settings_ui};
+use crate::soft_window::{MakeSurface, SoftWindow};
 use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::WindowEvent;
 use winit::event_loop::ActiveEventLoop;
 use winit::window::{Window, WindowId};
 
 pub struct SettingsWindow {
-    gl: GlWindow,
+    gl: SoftWindow,
     state: SettingsState,
 }
 
 impl SettingsWindow {
     /// Creates the window, hidden until `show`; `font` is the UI font file,
     /// if any.
-    pub fn new(event_loop: &ActiveEventLoop, font: Option<&[u8]>) -> Result<Self, String> {
+    pub fn new(
+        event_loop: &ActiveEventLoop,
+        font: Option<&[u8]>,
+        make: MakeSurface,
+    ) -> Result<Self, String> {
         let size = LogicalSize::new(f64::from(WINDOW_SIZE[0]), f64::from(WINDOW_SIZE[1]));
         let mut attributes = Window::default_attributes()
             .with_title("printaí Settings")
@@ -36,7 +40,7 @@ impl SettingsWindow {
                 p.y + (s.height as i32 - physical.height) / 2,
             ));
         }
-        let gl = GlWindow::new(event_loop, attributes, font, true, false)?;
+        let gl = SoftWindow::new(event_loop, attributes, font, false, make)?;
         Ok(Self {
             gl,
             state: SettingsState::default(),
@@ -49,8 +53,14 @@ impl SettingsWindow {
     /// forever.
     pub fn show(&mut self, model: &SettingsModel, now: f64) -> Vec<SettingsAction> {
         let actions = self.redraw(model, now);
-        self.gl.window().set_visible(true);
+        self.gl.set_visible(true);
         actions
+    }
+
+    /// A frame egui wanted later: asked for if due, else when it will be
+    /// (see `SoftWindow::poll_repaint`).
+    pub fn poll_repaint(&mut self, now: std::time::Instant) -> Option<std::time::Instant> {
+        self.gl.poll_repaint(now)
     }
 
     pub fn id(&self) -> WindowId {
@@ -104,9 +114,6 @@ impl SettingsWindow {
             .frame(|ui| actions = settings_ui(ui, state, model, now), true)
         {
             return actions;
-        }
-        if self.gl.wants_repaint() {
-            self.gl.window().request_redraw();
         }
         actions
     }

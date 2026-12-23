@@ -9,6 +9,7 @@ pub mod mp4;
 pub mod record;
 pub mod save;
 pub mod snipping;
+pub mod surface;
 pub mod tray;
 
 #[cfg(target_os = "windows")]
