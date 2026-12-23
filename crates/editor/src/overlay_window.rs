@@ -27,6 +27,10 @@ pub fn overlay_window_size(monitor: PhysicalSize<u32>) -> PhysicalSize<u32> {
     )
 }
 
+/// A hidden overlay's size: the driver keeps buffers as big as the window
+/// for as long as it exists, so it only covers its monitor while shown.
+const HIDDEN_SIZE: PhysicalSize<u32> = PhysicalSize::new(1, 1);
+
 /// How much smaller the blurred copy behind the glass panels is.
 const BLUR_FACTOR: u32 = 16;
 
@@ -63,7 +67,7 @@ impl OverlayWindow {
             .with_resizable(false)
             .with_window_level(WindowLevel::AlwaysOnTop)
             .with_position(monitor_position)
-            .with_inner_size(overlay_window_size(monitor_size))
+            .with_inner_size(HIDDEN_SIZE)
             .with_visible(false);
         // Don't wait for vsync: with one window per monitor, each swap would
         // wait for the others and halve the animation frame rate. The
@@ -107,6 +111,13 @@ impl OverlayWindow {
     /// `focus_window` fakes an Alt press, which can leave the previous app's
     /// menu bar active.
     pub fn show(&mut self, capture: &RgbaImage, desk: &mut Desktop, index: usize, now: f64) {
+        // Placed every time: Windows may have moved the hidden window (a
+        // monitor slept, a dock came back).
+        let window = self.gl.window();
+        window.set_outer_position(self.monitor_position);
+        if let Some(applied) = window.request_inner_size(overlay_window_size(self.monitor_size)) {
+            self.gl.resize(applied);
+        }
         self.set_capture(capture);
         self.state = OverlayState::default();
         self.visible = true;
@@ -216,6 +227,17 @@ impl OverlayWindow {
         // One more frame, never presented, so egui hands the textures' memory
         // back to the GPU.
         self.gl.frame(|_| {}, false);
+        self.shrink();
+    }
+
+    /// Down to `HIDDEN_SIZE`, so the driver lets go of the screen-sized
+    /// buffers a window this big draws into (tens of megabytes each).
+    fn shrink(&mut self) {
+        if let Some(applied) = self.gl.window().request_inner_size(HIDDEN_SIZE) {
+            self.gl.resize(applied);
+        }
+        // Drawn once at the new size, never shown, for the old buffers to go.
+        self.gl.frame(|_| {}, true);
     }
 
     pub fn on_window_event(
@@ -236,8 +258,13 @@ impl OverlayWindow {
                 // Keep covering the monitor pixel for pixel; Windows would
                 // otherwise rescale the window when it lands on a monitor with
                 // a different DPI.
+                let size = if self.visible {
+                    overlay_window_size(self.monitor_size)
+                } else {
+                    HIDDEN_SIZE
+                };
                 let mut writer = inner_size_writer.clone();
-                if let Err(e) = writer.request_inner_size(overlay_window_size(self.monitor_size)) {
+                if let Err(e) = writer.request_inner_size(size) {
                     log::warn!("keeping overlay size on DPI change: {e}");
                 }
                 None

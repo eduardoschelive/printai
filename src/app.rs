@@ -15,7 +15,7 @@ use printai_editor::menu_ui::{MenuItem, MenuOutcome};
 use printai_editor::menu_window::MenuWindow;
 use printai_editor::options::{EnterAction, ImageFormat};
 use printai_editor::overlay_ui::{Action, CaptureMode, OverlayOutcome};
-use printai_editor::overlay_window::{OverlayWindow, overlay_window_size};
+use printai_editor::overlay_window::OverlayWindow;
 use printai_editor::recording::compose::{OutputFormat, choose_format};
 use printai_editor::recording::gif::encode_gif;
 use printai_editor::recording::store::FrameReader;
@@ -28,7 +28,6 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tray_icon::TrayIconEvent;
 use winit::application::ApplicationHandler;
-use winit::dpi::PhysicalSize;
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::window::WindowId;
@@ -117,30 +116,6 @@ pub fn monitors_changed(current: &[MonitorKey], overlays: &[MonitorKey]) -> bool
     a.sort_unstable();
     b.sort_unstable();
     a != b
-}
-
-/// Where overlay windows should be for these monitors (slightly shorter than
-/// the monitor, see `WINDOW_HEIGHT_INSET_PX`).
-pub fn expected_window_keys(monitors: &[MonitorKey]) -> Vec<MonitorKey> {
-    monitors
-        .iter()
-        .map(|&(x, y, w, h)| {
-            let size = overlay_window_size(PhysicalSize::new(w, h));
-            (x, y, size.width, size.height)
-        })
-        .collect()
-}
-
-/// True when the overlays no longer fit the monitors: either the monitor set
-/// changed, or Windows moved/resized a hidden overlay window (e.g. after a
-/// monitor slept or a dock reconnected) while the monitor set stayed the same.
-pub fn overlays_stale(
-    current: &[MonitorKey],
-    overlay_monitors: &[MonitorKey],
-    overlay_windows: &[MonitorKey],
-) -> bool {
-    monitors_changed(current, overlay_monitors)
-        || monitors_changed(&expected_window_keys(current), overlay_windows)
 }
 
 /// The drawing style to start with: the one used last time, if any.
@@ -285,10 +260,9 @@ impl App {
             }
         }
         log::info!(
-            "{} overlay window(s) ready; monitors {:?}, windows {:?}",
+            "{} overlay window(s) ready; monitors {:?}",
             self.overlays.len(),
-            self.overlay_monitor_keys(),
-            self.overlay_window_keys()
+            self.overlay_monitor_keys()
         );
     }
 
@@ -297,19 +271,6 @@ impl App {
             .iter()
             .map(|o| {
                 let (p, s) = (o.monitor_position(), o.monitor_size());
-                (p.x, p.y, s.width, s.height)
-            })
-            .collect()
-    }
-
-    /// Where the overlay windows actually are now.
-    fn overlay_window_keys(&self) -> Vec<MonitorKey> {
-        self.overlays
-            .iter()
-            .map(|o| {
-                let window = o.window();
-                let p = window.outer_position().unwrap_or_default();
-                let s = window.outer_size();
                 (p.x, p.y, s.width, s.height)
             })
             .collect()
@@ -622,12 +583,9 @@ impl App {
                 (p.x, p.y, s.width, s.height)
             })
             .collect();
-        if overlays_stale(
-            &current,
-            &self.overlay_monitor_keys(),
-            &self.overlay_window_keys(),
-        ) {
-            log::info!("monitors or overlay windows changed, rebuilding overlays");
+        // A window Windows moved needs nothing: each is placed as it opens.
+        if monitors_changed(&current, &self.overlay_monitor_keys()) {
+            log::info!("monitors changed, rebuilding overlays");
             self.build_overlays(event_loop);
         }
 
@@ -1549,28 +1507,6 @@ mod tests {
         };
         assert_eq!(save_folder(&config), Some(PathBuf::from("D:\\Prints")));
         assert_eq!(save_folder(&Config::default()), save::default_dir());
-    }
-
-    #[test]
-    fn overlay_windows_are_one_row_shorter_than_monitors() {
-        assert_eq!(
-            expected_window_keys(&[(0, 0, 3440, 1440), (-1920, 357, 1920, 1080)]),
-            vec![(0, 0, 3440, 1439), (-1920, 357, 1920, 1079)]
-        );
-    }
-
-    #[test]
-    fn overlays_fresh_when_monitors_and_windows_match() {
-        let m = [(0, 0, 3440, 1440), (-1920, 357, 1920, 1080)];
-        let w = [(0, 0, 3440, 1439), (-1920, 357, 1920, 1079)];
-        assert!(!overlays_stale(&m, &m, &w));
-    }
-
-    #[test]
-    fn overlays_stale_when_windows_moved_but_monitors_did_not() {
-        let m = [(0, 0, 3440, 1440), (-1920, 357, 1920, 1080)];
-        let moved = [(0, 0, 3440, 1439), (0, 0, 1920, 1079)];
-        assert!(overlays_stale(&m, &m, &moved));
     }
 
     #[test]
