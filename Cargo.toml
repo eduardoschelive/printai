@@ -30,10 +30,56 @@ tray-icon = "0.28.0"
 winit = "0.30"
 xcap = "0.10.0"
 
+# Small by default: the UI, windowing and Windows bindings are most of the
+# code and none of it is hot. What crunches pixels (capture, PNG/JPEG, GIF,
+# image work) stays at full speed below.
 [profile.release]
-lto = "thin"
+lto = "fat"
+opt-level = "s"
 codegen-units = 1
 strip = true
+
+[profile.release.package.image]
+opt-level = 3
+
+[profile.release.package.png]
+opt-level = 3
+
+[profile.release.package.fdeflate]
+opt-level = 3
+
+[profile.release.package.miniz_oxide]
+opt-level = 3
+
+[profile.release.package.zune-jpeg]
+opt-level = 3
+
+[profile.release.package.zune-core]
+opt-level = 3
+
+[profile.release.package.gif]
+opt-level = 3
+
+[profile.release.package.color_quant]
+opt-level = 3
+
+[profile.release.package.qoi]
+opt-level = 3
+
+[profile.release.package.weezl]
+opt-level = 3
+
+[profile.release.package.crc32fast]
+opt-level = 3
+
+[profile.release.package.adler2]
+opt-level = 3
+
+[profile.release.package.simd-adler32]
+opt-level = 3
+
+[profile.release.package.xcap]
+opt-level = 3
 
 [dev-dependencies]
 tempfile = "3.27.0"
