@@ -22,5 +22,6 @@ pub mod render;
 pub mod session;
 pub mod settings_ui;
 pub mod settings_window;
+pub mod soft;
 pub mod toast_ui;
 pub mod toast_window;
