@@ -419,23 +419,44 @@ impl Annotation {
         }
     }
 
-    /// An arrow's head, pointing along the curve at the tip.
-    pub fn head(&self) -> Option<[Pos2; 3]> {
-        let Shape::Arrow(a, b) = self.shape else {
+    /// Where an arrow's head points from: the point on the curve one head
+    /// length back from the tip, so the head lines up with the stroke that
+    /// runs into it (the tangent at the tip alone turns it off the stroke
+    /// on a tight bend). The tail when the arrow is straight or shorter.
+    fn head_from(&self) -> Option<(Pos2, Pos2)> {
+        let Shape::Arrow(a, tip) = self.shape else {
             return None;
         };
-        let from = self
-            .bend
-            .filter(|c| c.distance(b) > f32::EPSILON)
-            .unwrap_or(a);
-        arrow_head(from, b, self.style.width)
+        let length = head_length(self.style.width);
+        let path = self.path();
+        let from = path
+            .windows(2)
+            .rev()
+            .find(|w| w[0].distance(tip) >= length)
+            .map_or(a, |w| {
+                // Along the segment that crosses the head's length.
+                let (near, far) = (w[1].distance(tip), w[0].distance(tip));
+                let t = if far > near {
+                    ((length - near) / (far - near)).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                w[1].lerp(w[0], t)
+            });
+        Some((from, tip))
+    }
+
+    /// An arrow's head, lined up with the stroke entering it.
+    pub fn head(&self) -> Option<[Pos2; 3]> {
+        let (from, tip) = self.head_from()?;
+        arrow_head(from, tip, self.style.width)
     }
 
     /// An arrow's shaft: its path, stopped short of the tip so the stroke's
     /// round cap stays inside the head. Lines are their whole path.
     pub fn shaft(&self) -> Vec<Pos2> {
         let mut path = self.path();
-        let Shape::Arrow(_, tip) = self.shape else {
+        let Some((from, tip)) = self.head_from() else {
             return path;
         };
         let back = head_length(self.style.width) * 0.6;
@@ -443,11 +464,11 @@ impl Annotation {
         while path.len() > 2 && path[path.len() - 2].distance(tip) <= back {
             path.pop();
         }
-        // ...then end `back` before the tip, along the last segment.
+        // ...then end `back` before the tip, on the head's axis.
         if let [.., before, last] = path.as_mut_slice() {
-            let room = before.distance(tip);
-            *last = if room > back {
-                tip - (tip - *before).normalized() * back
+            let dir = (tip - from).normalized();
+            *last = if before.distance(tip) > back && dir.is_finite() {
+                tip - dir * back
             } else {
                 *before
             };
@@ -1575,6 +1596,32 @@ mod tests {
         assert_eq!(tip, pos2(100., 0.));
         // Coming from straight below: the head's base sits below the tip.
         assert!(left.y > 0.0 && right.y > 0.0);
+    }
+
+    #[test]
+    fn a_curved_arrow_head_lines_up_with_the_stroke_entering_it() {
+        // A tight bend near the tip: the tangent at the tip alone points
+        // the head well off the stroke that runs into it.
+        let mut arrow = Annotation::new(Shape::Arrow(pos2(300., 200.), pos2(0., 0.)), style());
+        arrow.bend = Some(pos2(40., 160.));
+        let [tip, left, right] = arrow.head().unwrap();
+        let base = left.lerp(right, 0.5);
+        let axis = (tip - base).normalized();
+        // Where the curve is one head length from the tip.
+        let length = tip.distance(base);
+        let path = arrow.path();
+        let entry = path
+            .iter()
+            .rev()
+            .find(|p| p.distance(tip) >= length)
+            .copied()
+            .unwrap();
+        let chord = (tip - entry).normalized();
+        assert!(axis.dot(chord) > 0.995, "{axis:?} vs {chord:?}");
+        // The shaft ends on that axis, inside the head.
+        let end = *arrow.shaft().last().unwrap();
+        let along = (tip - end).normalized();
+        assert!(along.dot(axis) > 0.999, "{along:?} vs {axis:?}");
     }
 
     #[test]
