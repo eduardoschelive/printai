@@ -2402,13 +2402,14 @@ fn paint_preview(painter: &Painter, ppp: f32, rect: Rect, style: Style) {
     );
     let to_px = |p: Pos2| pos2(p.x * ppp, p.y * ppp);
     let to_pt = |p: Pos2| pos2(p.x / ppp, p.y / ppp);
-    let tip = heading.right_center() + vec2(16.0, 2.0);
-    let tail = pos2(picture.left() - 22.0, inner.bottom() - 4.0);
+    // From beside the picture to the boxed heading, in an even arc over the
+    // text, stopping short of the box.
+    let tip = heading.right_center() + vec2(18.0, 8.0);
+    let tail = pos2(picture.left() - 18.0, inner.bottom() - 14.0);
+    let sag = (tip - tail).rot90().normalized() * tip.distance(tail) * 0.2;
+    let mid = tail.lerp(tip, 0.5) - sag;
     let mut arrow = Annotation::new(Drawn::Arrow(to_px(tail), to_px(tip)), style);
-    arrow.bend = Some(to_px(pos2(
-        lerp(tip.x..=tail.x, 0.15),
-        lerp(tip.y..=tail.y, 0.8),
-    )));
+    arrow.bend = Some(to_px(crate::annotation::bend_through(tail, tip, mid)));
     let shaft: Vec<Pos2> = arrow.shaft().into_iter().map(to_pt).collect();
     painter.add(Shape::line(shaft, stroke));
     if let Some(head) = arrow.head() {
