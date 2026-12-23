@@ -2,6 +2,7 @@
 //! clipboard and saving together on the winit event loop.
 
 use crate::config::{self, Config};
+use crate::idle::{IdleRelease, Step};
 use crate::platform::{self, autostart, capture, clipboard, save, snipping, tray};
 use crate::recording::{RecordingSession, SessionEvent};
 use image::RgbaImage;
@@ -219,6 +220,8 @@ pub struct App {
     started: bool,
     /// Settings was asked for before the app finished starting.
     settings_pending: bool,
+    /// When to hand idle memory back to Windows.
+    idle: IdleRelease,
     /// The settings window, while open.
     settings: Option<SettingsWindow>,
     /// The tray menu, created hidden at startup.
@@ -257,6 +260,7 @@ impl App {
             clock: Instant::now(),
             started: false,
             settings_pending: false,
+            idle: IdleRelease::default(),
             settings: None,
             menu: None,
             toast: None,
@@ -1279,14 +1283,26 @@ fn save_recording(reader: &FrameReader, job: &SaveJob) -> Result<Option<Action>,
 
 impl ApplicationHandler<AppEvent> for App {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        use winit::event_loop::ControlFlow;
         let recording = self.recording.as_ref().is_some_and(|r| r.session.is_some());
         if recording {
             self.recording_tick();
-            event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(
-                Instant::now() + RECORDING_TICK,
-            ));
-        } else {
-            event_loop.set_control_flow(winit::event_loop::ControlFlow::Wait);
+            event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + RECORDING_TICK));
+        }
+        let busy = self.recording.is_some()
+            || self.session.is_some()
+            || self.settings.is_some()
+            || self.menu.as_ref().is_some_and(MenuWindow::is_visible)
+            || self.toast.as_ref().is_some_and(ToastWindow::is_visible)
+            || self.overlays.iter().any(OverlayWindow::is_visible);
+        match self.idle.step(busy, Instant::now()) {
+            Step::Release => {
+                platform::release_idle_memory();
+                event_loop.set_control_flow(ControlFlow::Wait);
+            }
+            Step::WakeAt(at) => event_loop.set_control_flow(ControlFlow::WaitUntil(at)),
+            Step::Wait if !recording => event_loop.set_control_flow(ControlFlow::Wait),
+            Step::Wait => {}
         }
     }
 

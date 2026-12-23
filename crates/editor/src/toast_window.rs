@@ -90,6 +90,10 @@ impl ToastWindow {
         self.gl.window().set_visible(true);
     }
 
+    pub fn is_visible(&self) -> bool {
+        self.visible
+    }
+
     pub fn hide(&mut self) {
         if self.visible {
             self.gl.window().set_visible(false);

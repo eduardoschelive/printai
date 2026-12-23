@@ -210,6 +210,19 @@ pub fn listen_for_open_settings(open: impl Fn() + Send + 'static) -> std::io::Re
     Ok(())
 }
 
+/// Hands this process's memory pages back to Windows (see `crate::idle`):
+/// they go where Windows keeps memory it can give to anyone, and come back
+/// one by one as the app touches them again.
+pub fn release_idle_memory() {
+    use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: the current process's pseudo-handle is always valid and needs
+    // no closing.
+    if let Err(e) = unsafe { EmptyWorkingSet(GetCurrentProcess()) } {
+        log::warn!("handing idle memory back: {e}");
+    }
+}
+
 /// Cursor position in physical screen pixels.
 pub fn cursor_position() -> Option<(i32, i32)> {
     let mut p = POINT::default();

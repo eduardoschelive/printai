@@ -2,6 +2,7 @@
 
 mod app;
 mod config;
+mod idle;
 mod logging;
 mod platform;
 mod recording;
