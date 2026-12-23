@@ -24,8 +24,17 @@ fn forward<E>(
     }
 }
 
+/// The flag the Start menu and desktop shortcuts and the installer launch
+/// with: open Settings, so that starting a tray app visibly does something.
+const SETTINGS_FLAG: &str = "--settings";
+
+fn wants_settings(mut args: impl Iterator<Item = String>) -> bool {
+    args.any(|a| a == SETTINGS_FLAG)
+}
+
 fn main() {
     logging::install_panic_hook();
+    let open_settings = wants_settings(std::env::args().skip(1));
     let dir = config::default_dir();
     if let (Some(old), Some(new)) = (config::old_dir(), &dir) {
         config::migrate_settings(&old, new);
@@ -41,7 +50,11 @@ fn main() {
     let _instance = match instance {
         Ok(Some(guard)) => Some(guard),
         Ok(None) => {
-            log::info!("another instance is running, exiting");
+            if open_settings && platform::ask_running_to_open_settings() {
+                log::info!("asked the running instance to open Settings");
+            } else {
+                log::info!("another instance is running, exiting");
+            }
             return;
         }
         Err(e) => {
@@ -75,9 +88,31 @@ fn main() {
         }
     };
 
+    let on_open_settings = forward(event_loop.create_proxy(), |()| AppEvent::OpenSettings);
+    if let Err(e) = platform::listen_for_open_settings(move || on_open_settings(())) {
+        log::warn!("listening for other launches: {e}");
+    }
+    if open_settings {
+        let _ = event_loop.create_proxy().send_event(AppEvent::OpenSettings);
+    }
+
     log::info!("printai started");
     let mut app = App::new(event_loop.create_proxy(), config, config_path);
     if let Err(e) = event_loop.run_app(&mut app) {
         log::error!("event loop: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_settings_flag_is_found_among_the_arguments() {
+        let args = |list: &[&str]| list.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        assert!(wants_settings(args(&["--settings"]).into_iter()));
+        assert!(wants_settings(args(&["x", "--settings"]).into_iter()));
+        assert!(!wants_settings(args(&[]).into_iter()));
+        assert!(!wants_settings(args(&["--setting"]).into_iter()));
     }
 }

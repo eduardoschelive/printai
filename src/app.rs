@@ -47,6 +47,8 @@ pub enum AppEvent {
     /// A finished recording was saved or copied (`None`: the Save As dialog
     /// was closed), or couldn't be.
     RecordingDone(Result<Option<Action>, String>),
+    /// Launched with `--settings`, or another launch asked for Settings.
+    OpenSettings,
 }
 
 /// A recording over the open selection.
@@ -210,6 +212,8 @@ pub struct App {
     /// One clock for every overlay's animations.
     clock: Instant,
     started: bool,
+    /// Settings was asked for before the app finished starting.
+    settings_pending: bool,
     /// The settings window, while open.
     settings: Option<SettingsWindow>,
     /// The tray menu, created hidden at startup.
@@ -244,6 +248,7 @@ impl App {
             desk: Desktop::from_pixels(&[], CaptureMode::Area, None),
             clock: Instant::now(),
             started: false,
+            settings_pending: false,
             settings: None,
             menu: None,
             snipping_conflict: false,
@@ -1248,6 +1253,9 @@ impl ApplicationHandler<AppEvent> for App {
             }
             Err(e) => log::error!("creating the tray menu: {e}"),
         }
+        if std::mem::take(&mut self.settings_pending) {
+            self.open_settings(event_loop);
+        }
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: AppEvent) {
@@ -1262,6 +1270,8 @@ impl ApplicationHandler<AppEvent> for App {
                 }
             }
             AppEvent::RecordingDone(result) => self.recording_done(result),
+            AppEvent::OpenSettings if !self.started => self.settings_pending = true,
+            AppEvent::OpenSettings => self.open_settings(event_loop),
             AppEvent::DelayDone(id) => {
                 if id == self.delay_id {
                     self.on_printscreen(event_loop);

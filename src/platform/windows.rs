@@ -6,10 +6,14 @@ use std::sync::OnceLock;
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, LPARAM, LRESULT, POINT, WPARAM,
+    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, LPARAM, LRESULT, POINT, WAIT_OBJECT_0,
+    WPARAM,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::{CreateMutexW, GetCurrentThreadId};
+use windows::Win32::System::Threading::{
+    CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, GetCurrentThreadId, INFINITE, OpenEventW,
+    SetEvent, WaitForSingleObject,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_LWIN, VK_MENU, VK_RWIN, VK_SNAPSHOT,
 };
@@ -166,6 +170,44 @@ pub fn acquire_single_instance() -> std::io::Result<Option<InstanceGuard>> {
         return Ok(None);
     }
     Ok(Some(InstanceGuard(handle)))
+}
+
+/// The event a launch sets to have the running printaí open Settings.
+const OPEN_SETTINGS: windows::core::PCWSTR = w!("Local\\printai-open-settings");
+
+/// Asks the running printaí to open Settings; false when none listens.
+pub fn ask_running_to_open_settings() -> bool {
+    // SAFETY: opening a named event by a static, NUL-terminated name.
+    let Ok(event) = (unsafe { OpenEventW(EVENT_MODIFY_STATE, false, OPEN_SETTINGS) }) else {
+        return false;
+    };
+    // SAFETY: `event` is a live handle we own; it is closed right after.
+    let asked = unsafe { SetEvent(event) }.is_ok();
+    // SAFETY: closed exactly once.
+    let _ = unsafe { CloseHandle(event) };
+    asked
+}
+
+/// Calls `open` on a thread of its own each time another launch asks for
+/// Settings (see `ask_running_to_open_settings`), for as long as the app
+/// runs.
+pub fn listen_for_open_settings(open: impl Fn() + Send + 'static) -> std::io::Result<()> {
+    // SAFETY: an auto-reset, unsignalled event with a static name; its
+    // handle is kept for the life of the process.
+    let event = unsafe { CreateEventW(None, false, false, OPEN_SETTINGS) }
+        .map_err(std::io::Error::other)?;
+    // A raw handle is not `Send`; its value is.
+    let raw = event.0 as isize;
+    std::thread::Builder::new()
+        .name("open-settings".into())
+        .spawn(move || {
+            let event = HANDLE(raw as *mut _);
+            // SAFETY: the handle stays open for as long as the process runs.
+            while unsafe { WaitForSingleObject(event, INFINITE) } == WAIT_OBJECT_0 {
+                open();
+            }
+        })?;
+    Ok(())
 }
 
 /// Cursor position in physical screen pixels.

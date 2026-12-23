@@ -15,7 +15,8 @@ pub mod tray;
 mod windows;
 #[cfg(target_os = "windows")]
 pub use windows::{
-    acquire_single_instance, ask_yes_no, cursor_position, disable_snipping_printscreen,
-    focus_overlay, open_folder, open_url, pick_folder, read_snipping_value, start_printscreen_hook,
-    tweak_menu_window, tweak_overlay, tweak_settings_window, ui_font, windows_build,
+    acquire_single_instance, ask_running_to_open_settings, ask_yes_no, cursor_position,
+    disable_snipping_printscreen, focus_overlay, listen_for_open_settings, open_folder, open_url,
+    pick_folder, read_snipping_value, start_printscreen_hook, tweak_menu_window, tweak_overlay,
+    tweak_settings_window, ui_font, windows_build,
 };
