@@ -54,6 +54,7 @@ Everything you pick sticks around for next time.
 - Selections can cross monitors, and you can move them around after drawing.
 - Pressing PrintScreen again while the overlay is open grabs a fresh image and keeps your selection.
 - It remembers your last color, width and capture mode.
+- Once a copy or save is really done, a small note at the bottom of the screen says so (or says it failed). Click a saved one to see the file in its folder.
 - From the tray, a capture can wait a few seconds first, to catch menus that close when you press a key.
 - Win+PrtSc and Alt+PrtSc are left alone, so the Windows ones still work.
 

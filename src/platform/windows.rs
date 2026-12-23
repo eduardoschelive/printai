@@ -491,6 +491,17 @@ pub fn open_folder(dir: &std::path::Path) {
     }
 }
 
+/// Opens Explorer on `file`'s folder with the file selected.
+pub fn show_in_folder(file: &std::path::Path) {
+    use std::os::windows::process::CommandExt;
+    // Explorer wants `/select,"path"` exactly as written, which the usual
+    // argument quoting would not produce.
+    let arg = format!("/select,\"{}\"", file.display());
+    if let Err(e) = std::process::Command::new("explorer").raw_arg(arg).spawn() {
+        log::error!("showing {}: {e}", file.display());
+    }
+}
+
 /// Opens a web address in the default browser.
 pub fn open_url(url: &str) {
     if let Err(e) = std::process::Command::new("explorer").arg(url).spawn() {

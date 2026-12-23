@@ -20,6 +20,7 @@ use printai_editor::overlay_ui::{CaptureMode, OverlayState, OverlayView, overlay
 use printai_editor::settings_ui::{
     Section, SettingsModel, SettingsState, WINDOW_SIZE, settings_ui, sidebar,
 };
+use printai_editor::toast_ui::{Notice, ToastState, text_width, toast_size, toast_ui};
 use raster::{Canvas, Renderer};
 use std::path::{Path, PathBuf};
 
@@ -60,6 +61,21 @@ fn run(out: &Path) -> Result<(), String> {
     settings_scene(font, Section::Colors)?.save(&out.join("settings-colors.png"))?;
     menu_scene(font).save(&out.join("tray-menu.png"))?;
     if let Some(dir) = std::env::var_os("PRINTAI_SHOTS_FULL") {
+        let notices = [
+            ("copied", Notice::Copied),
+            (
+                "saved",
+                Notice::Saved {
+                    file: "printai-2026-12-23_08-40-00.png".into(),
+                    copied: false,
+                },
+            ),
+            ("failed", Notice::Failed("Couldn't save the screenshot")),
+        ];
+        for (name, notice) in notices {
+            toast_scene(font, notice)
+                .save(&PathBuf::from(&dir).join(format!("toast-{name}.png")))?;
+        }
         for section in Section::ALL {
             let name = format!("settings-{section:?}.png").to_lowercase();
             settings_scene(font, section)?.save(&PathBuf::from(&dir).join(name))?;
@@ -657,6 +673,26 @@ fn settings_scene(font: Option<&[u8]>, section: Section) -> Result<Canvas, Strin
     let mut canvas = r.paint(output);
     canvas.round_corners(8.0 * PPP);
     Ok(canvas)
+}
+
+/// The note that a copy or save is done, fully shown.
+fn toast_scene(font: Option<&[u8]>, notice: Notice) -> Canvas {
+    let mut measure = Renderer::new(vec2(400.0, 60.0), PPP, font);
+    let mut width = 0.0;
+    measure.frame(0.1, vec![], |ui| width = text_width(ui.painter(), &notice));
+    let size = toast_size(width);
+    let mut r = Renderer::new(size, PPP, font);
+    let mut state = ToastState::default();
+    state.show(notice, 0.0);
+    // egui settles the screen's size on the first frame.
+    let mut frame = |r: &mut Renderer| {
+        r.frame(0.5, vec![], |ui| {
+            let _ = toast_ui(ui, &mut state, 1.0);
+        })
+    };
+    frame(&mut r);
+    let output = frame(&mut r);
+    r.paint(output)
 }
 
 fn menu_scene(font: Option<&[u8]>) -> Canvas {

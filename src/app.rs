@@ -21,6 +21,8 @@ use printai_editor::recording::store::FrameReader;
 use printai_editor::session::Session;
 use printai_editor::settings_ui::{SettingsAction, SettingsModel};
 use printai_editor::settings_window::SettingsWindow;
+use printai_editor::toast_ui::{Notice, ToastOutcome};
+use printai_editor::toast_window::ToastWindow;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tray_icon::TrayIconEvent;
@@ -49,6 +51,13 @@ pub enum AppEvent {
     RecordingDone(Result<Option<Action>, String>),
     /// Launched with `--settings`, or another launch asked for Settings.
     OpenSettings,
+    /// A screenshot was copied or saved (or not): say so on monitor
+    /// `monitor` (an overlay index); the saved file, if any.
+    Exported {
+        notice: Notice,
+        file: Option<PathBuf>,
+        monitor: usize,
+    },
 }
 
 /// A recording over the open selection.
@@ -94,10 +103,6 @@ pub enum SnippingAnswer {
     FixFailed,
     Declined,
 }
-
-/// Shown for a moment after Save, before the overlay closes.
-const SAVED_TOAST: &str = "Saved to Pictures\\Screenshots";
-const SAVED_TOAST_CUSTOM: &str = "Saved";
 
 const SNIPPING_TITLE: &str = "printaí";
 const SNIPPING_QUESTION: &str = "Windows is set to open Snipping Tool when you press Print Screen, so both open at the same time.\n\nTurn that off so Print Screen opens only printaí?\n\nYou can turn it back on any time in Settings > Accessibility > Keyboard.";
@@ -218,6 +223,9 @@ pub struct App {
     settings: Option<SettingsWindow>,
     /// The tray menu, created hidden at startup.
     menu: Option<MenuWindow>,
+    /// The note that says a copy or save is done, and the file it is about.
+    toast: Option<ToastWindow>,
+    toast_file: Option<PathBuf>,
     /// Snipping Tool also opens on PrintScreen.
     snipping_conflict: bool,
     /// printaí starts with Windows (read when Settings opens).
@@ -251,6 +259,8 @@ impl App {
             settings_pending: false,
             settings: None,
             menu: None,
+            toast: None,
+            toast_file: None,
             snipping_conflict: false,
             autostart: false,
             picking_folder: false,
@@ -724,6 +734,34 @@ impl App {
         self.session.take()
     }
 
+    /// The overlay (monitor) whose screen holds `p`, global pixels; the
+    /// first one when none does.
+    fn monitor_at(&self, p: (i32, i32)) -> usize {
+        self.overlays
+            .iter()
+            .position(|o| {
+                let (at, size) = (o.monitor_position(), o.monitor_size());
+                let (x, y) = (i64::from(p.0), i64::from(p.1));
+                i64::from(at.x) <= x
+                    && x < i64::from(at.x) + i64::from(size.width)
+                    && i64::from(at.y) <= y
+                    && y < i64::from(at.y) + i64::from(size.height)
+            })
+            .unwrap_or(0)
+    }
+
+    /// Says a screenshot was copied or saved (or not), at the bottom of
+    /// monitor `monitor`.
+    fn show_toast(&mut self, notice: Notice, file: Option<PathBuf>, monitor: usize) {
+        let now = self.now();
+        let (Some(toast), Some(overlay)) = (self.toast.as_mut(), self.overlays.get(monitor)) else {
+            return;
+        };
+        let place = (overlay.monitor_position(), overlay.monitor_size());
+        toast.show(notice, place, overlay.window().scale_factor(), now);
+        self.toast_file = file;
+    }
+
     /// Remembers the capture mode the user switched to.
     fn mode_changed(&mut self, mode: CaptureMode) {
         if self.config.capture_mode != mode {
@@ -748,19 +786,15 @@ impl App {
             .map(|o| (o.monitor_position().x, o.monitor_position().y))
             .collect();
         let annotations: Vec<_> = self.desk.annotations().iter().cloned().collect();
-        let (flash, toast) = match action {
-            Action::Copy => (Some(rect), None),
-            Action::Save => {
-                let toast = if self.config.save_dir.is_some() {
-                    SAVED_TOAST_CUSTOM
-                } else {
-                    SAVED_TOAST
-                };
-                (Some(rect), Some(toast))
-            }
-            Action::SaveAs | Action::Enter => (None, None),
-        };
-        let Some(captures) = self.close_selection(flash, toast) else {
+        // The note comes once the work is done, on the screen the area's
+        // middle is on.
+        let flash = matches!(action, Action::Copy | Action::Save).then_some(rect);
+        let center = (
+            rect.x.saturating_add((rect.w / 2) as i32),
+            rect.y.saturating_add((rect.h / 2) as i32),
+        );
+        let monitor = self.monitor_at(center);
+        let Some(captures) = self.close_selection(flash, None) else {
             return;
         };
         let parts: Vec<((i32, i32), RgbaImage)> = positions
@@ -774,6 +808,7 @@ impl App {
             file_name: self.config.file_name.clone(),
             format: self.config.format,
         };
+        let proxy = self.proxy.clone();
         let spawned = std::thread::Builder::new()
             .name("export".into())
             .spawn(move || {
@@ -781,7 +816,13 @@ impl App {
                     parts.iter().map(|(p, c)| (*p, c)).collect();
                 let image = crop_desktop(&refs, rect);
                 let image = Session::new(image, (rect.x, rect.y), annotations).export();
-                export(&image, action, &target);
+                if let Some((notice, file)) = export(&image, action, &target) {
+                    let _ = proxy.send_event(AppEvent::Exported {
+                        notice,
+                        file,
+                        monitor,
+                    });
+                }
             });
         if let Err(e) = spawned {
             log::error!("starting export thread: {e}");
@@ -1122,41 +1163,64 @@ struct ExportTarget {
     format: ImageFormat,
 }
 
-/// Runs on a worker thread: copies or saves the finished image.
-fn export(image: &RgbaImage, action: Action, target: &ExportTarget) {
+/// Runs on a worker thread: copies or saves the finished image. Says how
+/// it went, with the saved file if any; `None` when the Save As dialog was
+/// closed.
+fn export(
+    image: &RgbaImage,
+    action: Action,
+    target: &ExportTarget,
+) -> Option<(Notice, Option<PathBuf>)> {
     let now = chrono::Local::now().naive_local();
-    let copy = |image: &RgbaImage| {
-        if let Err(e) = clipboard::copy_image(image) {
+    let copy = |image: &RgbaImage| match clipboard::copy_image(image) {
+        Ok(()) => true,
+        Err(e) => {
             log::error!("{e}");
+            false
         }
     };
-    match action {
-        Action::Copy | Action::Enter => copy(image),
+    let saved = |path: PathBuf, copied: bool| {
+        log::info!("saved {}", path.display());
+        let file = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        (Notice::Saved { file, copied }, Some(path))
+    };
+    const NOT_SAVED: Notice = Notice::Failed("Couldn't save the screenshot");
+    Some(match action {
+        Action::Copy | Action::Enter => match copy(image) {
+            true => (Notice::Copied, None),
+            false => (Notice::Failed("Couldn't copy the screenshot"), None),
+        },
         Action::Save => {
-            if target.copy_on_save {
-                copy(image);
-            }
+            let copied = target.copy_on_save && copy(image);
             let Some(dir) = &target.save_dir else {
                 log::error!("no folder to save the screenshot in");
-                return;
+                return Some((NOT_SAVED, None));
             };
             match save::save_image(image, dir, &target.file_name, target.format, now) {
-                Ok(path) => log::info!("saved {}", path.display()),
-                Err(e) => log::error!("saving screenshot to {}: {e}", dir.display()),
+                Ok(path) => saved(path, copied),
+                Err(e) => {
+                    log::error!("saving screenshot to {}: {e}", dir.display());
+                    (NOT_SAVED, None)
+                }
             }
         }
         Action::SaveAs => {
             let name = save::screenshot_file_name(&target.file_name, now, 0, target.format);
             let dir = target.save_dir.as_deref();
-            let Some(path) = save::ask_save_path(dir, &name, target.format) else {
-                return; // The user closed the dialog.
-            };
+            // `None`: the user closed the dialog.
+            let path = save::ask_save_path(dir, &name, target.format)?;
             match save::save_image_to(image, &path) {
-                Ok(()) => log::info!("saved {}", path.display()),
-                Err(e) => log::error!("saving screenshot to {}: {e}", path.display()),
+                Ok(()) => saved(path, false),
+                Err(e) => {
+                    log::error!("saving screenshot to {}: {e}", path.display());
+                    (NOT_SAVED, None)
+                }
             }
         }
-    }
+    })
 }
 
 /// What saving a recording needs from the settings.
@@ -1253,6 +1317,14 @@ impl ApplicationHandler<AppEvent> for App {
             }
             Err(e) => log::error!("creating the tray menu: {e}"),
         }
+        match ToastWindow::new(event_loop, self.font.as_deref()) {
+            Ok(toast) => {
+                // Out of the taskbar and of captures, like the overlays.
+                platform::tweak_overlay(toast.window());
+                self.toast = Some(toast);
+            }
+            Err(e) => log::error!("creating the done note: {e}"),
+        }
         if std::mem::take(&mut self.settings_pending) {
             self.open_settings(event_loop);
         }
@@ -1270,6 +1342,11 @@ impl ApplicationHandler<AppEvent> for App {
                 }
             }
             AppEvent::RecordingDone(result) => self.recording_done(result),
+            AppEvent::Exported {
+                notice,
+                file,
+                monitor,
+            } => self.show_toast(notice, file, monitor),
             AppEvent::OpenSettings if !self.started => self.settings_pending = true,
             AppEvent::OpenSettings => self.open_settings(event_loop),
             AppEvent::DelayDone(id) => {
@@ -1288,6 +1365,17 @@ impl ApplicationHandler<AppEvent> for App {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        let now = self.now();
+        if let Some(toast) = self.toast.as_mut()
+            && toast.id() == id
+        {
+            if toast.on_window_event(&event, now) == Some(ToastOutcome::ShowFile)
+                && let Some(file) = &self.toast_file
+            {
+                platform::show_in_folder(file);
+            }
+            return;
+        }
         if let Some(menu) = self.menu.as_mut()
             && menu.id() == id
         {
